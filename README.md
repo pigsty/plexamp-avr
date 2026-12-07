@@ -7,6 +7,32 @@ automatically if it drops) and tracks the power, input, volume and mute state of
 zones 1–3 from the events the AVR sends. A mobile-first web UI and an HTTP API
 expose basic controls for each zone.
 
+AVR power is refreshed for all three zones every `avr_poll_interval_seconds`
+(default `30`). Input and volume are refreshed for zones confirmed on. Z1 uses
+separate `ZM?`, `SI?` and `MV?` queries; Z2/Z3 use bundled status replies, with
+input/volume ignored while off. Polling discovers missed input changes and fires
+the normal input hooks once; initial/reconnected state and unchanged polls do
+not fire hooks. Set the interval to `0` to disable periodic polling; startup
+synchronization, explicit queries and idle connection-health probes remain active.
+
+All AVR traffic shares one bounded scheduler and one TCP socket. Foreground
+commands take priority over follow-ups/restores and background refreshes, with
+at least 50 ms between writes. Busy polling ticks are skipped, never queued or
+replayed in a catch-up burst; a foreground command abandons the remainder of
+an active poll after its current query finishes. The power-on/input-selection
+delay also counts as busy. The queue holds at most 100 pending requests;
+overflow, expiry and send failures are logged and reported as failures.
+
+Safe status queries and guarded volume restores make at most three attempts
+with exponential backoff and jitter, capped at 30 seconds. Queries use
+`request_timeout_seconds` per attempt. Reconnects also back off up to 30 seconds.
+User commands are never blindly replayed after a failed TCP write, because the
+receiver might already have acted on part or all of it. A successful command
+result means the write succeeded, not that an AVR echo was received. Queries
+are serialized and matched to valid replies after their send boundary; Denon's
+protocol has no request IDs, so a late identical reply or unsolicited event
+cannot be distinguished perfectly from a solicited response.
+
 ## Install
 
 On the Linux host running Plexamp and able to reach the AVR:
@@ -236,8 +262,9 @@ WebSocket and in `/api/status`. Errors return JSON `{"error": "..."}` with
 `400` (invalid value), `404` (unknown zone or path), `405` (wrong method),
 `411` (missing `Content-Length`), `413` (body larger than 4 KiB, 64 KiB for
 webhooks), `415` (not JSON), `426` (`/api/ws` without a WebSocket upgrade),
-`500` (webhooks could not be saved to the config store) or `503` (AVR not
-connected, webhook dispatcher unavailable or its queue full).
+`500` (webhooks could not be saved to the config store) or `503` (AVR command
+could not be sent, including disconnection, queue overflow or expiry; webhook
+dispatcher unavailable or its queue full).
 
 ### WebSocket
 

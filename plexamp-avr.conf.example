@@ -8,6 +8,10 @@ off_timer_seconds = 900
 # Volumes are remembered automatically for each zone/input.
 power_on_delay_seconds = 5.0
 request_timeout_seconds = 5.0
+# Periodic all-zone AVR power refresh; input/volume are refreshed for on zones.
+# Seconds between ticks; 0 disables periodic polling, not connection health checks.
+# Busy ticks are skipped, not queued.
+avr_poll_interval_seconds = 30.0
 # Web UI and HTTP API (no authentication; only expose on trusted networks).
 web_enabled = true
 web_host = 0.0.0.0

@@ -8,11 +8,11 @@ from plexamp_avr.config import Config
 
 
 class ConfigTests(unittest.TestCase):
-    def read_config(self, aliases=""):
+    def read_config(self, aliases="", settings=""):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         path = Path(temporary.name) / "plexamp-avr.conf"
-        path.write_text(f"[plexamp-avr]\navr_input_aliases = {aliases}\n")
+        path.write_text(f"[plexamp-avr]\navr_input_aliases = {aliases}\n{settings}")
         return Config.from_file(path)
 
     def test_reads_input_aliases_and_normalizes_names(self):
@@ -49,6 +49,21 @@ class ConfigTests(unittest.TestCase):
         path.write_text("[plexamp-avr]\npreset_volume=obsolete\n")
         config = Config.from_file(path)
         self.assertFalse(hasattr(config, "preset_volume"))
+
+    def test_poll_interval_defaults_and_file_values(self):
+        self.assertEqual(self.read_config().avr_poll_interval_seconds, 30)
+        for value in (0, .5, 120):
+            with self.subTest(value=value):
+                config = self.read_config(settings=f"avr_poll_interval_seconds={value}\n")
+                self.assertEqual(config.avr_poll_interval_seconds, value)
+
+    def test_invalid_poll_intervals_are_rejected(self):
+        for value in ("-1", "nan", "inf", "-inf", "true", "invalid"):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                self.read_config(settings=f"avr_poll_interval_seconds={value}\n")
+        for value in (True, False, -1, float("nan"), float("inf"), "30", None):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                Config(avr_poll_interval_seconds=value)
 
 
 if __name__ == "__main__":

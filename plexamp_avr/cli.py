@@ -27,6 +27,7 @@ def main() -> None:
         config.avr_host, config.avr_port, config.request_timeout_seconds,
         data_dir=config.data_dir,
         max_volume=config.max_volume,
+        poll_interval_seconds=config.avr_poll_interval_seconds,
     )
     webhooks = WebhookStore(config.data_dir)
     tags = TagStore(config.data_dir)
