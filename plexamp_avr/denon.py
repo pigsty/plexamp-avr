@@ -2,22 +2,22 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
+import random
 import re
 import socket
 import tempfile
 import threading
 import time
 from collections import deque
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
 LOGGER = logging.getLogger(__name__)
 
 ZONES = ("z1", "z2", "z3")
-# Queries sent after every (re)connect to populate the zone state.
-STATUS_QUERIES = ("ZM?", "SI?", "MV?", "MU?", "MS?", "Z2?", "Z2MU?", "Z3?", "Z3MU?")
 # Denon recommends at least 50ms between commands.
 COMMAND_INTERVAL_SECONDS = 0.05
 VOLUME_RESTORE_SECONDS = 5.0
@@ -25,6 +25,9 @@ VOLUME_RESTORE_SECONDS = 5.0
 VOLUME_RESTORE_ATTEMPTS = 3
 VOLUME_RESTORE_RETRY_SECONDS = 1.0
 INPUT_STATUS_TIMEOUT_SECONDS = 5.0
+QUEUE_LIMIT = 100
+QUERY_ATTEMPTS = 3
+BACKOFF_CAP_SECONDS = 30.0
 # Number of recent AVR status updates and commands kept for the debug view.
 HISTORY_SIZE = 25
 # Zone 2/3 events that do not describe power, input, volume or mute.
@@ -51,7 +54,43 @@ class _VolumeRestore:
     ready: bool = False
     restoring: float | None = None
     attempts: int = 0
-    timer: threading.Timer | None = None
+    timer: _Request | None = None
+
+
+@dataclass
+class _Request:
+    command: str = ""
+    priority: int = 0
+    generation: int = 0
+    due: float = 0.0
+    deadline: float = 0.0
+    interval: float = 0.0
+    attempts: int = 0
+    max_attempts: int = 1
+    sent_at: float = 0.0
+    start_seq: int = 0
+    query: bool = False
+    bundle: bool = False
+    replies: dict[str, str] = field(default_factory=dict)
+    response_ready: bool = False
+    action: Callable[[], None] | None = None
+    callback: Callable[[_Request], None] | None = None
+    guard: Callable[[], bool] | None = None
+    suppress_power_restore: bool = False
+    track: bool = True
+    note: str | None = None
+    done: bool = False
+    ok: bool = False
+    cancelled: bool = False
+    error: ValueError | None = None
+
+    def cancel(self) -> None:
+        self.cancelled = True
+
+
+def _backoff(base: float, attempt: int) -> float:
+    ceiling = min(BACKOFF_CAP_SECONDS, base * 2 ** min(attempt - 1, 10))
+    return random.uniform(ceiling * 0.8, ceiling)
 
 
 def normalize_zone(zone: str) -> str | None:
@@ -180,10 +219,15 @@ class DenonClient:
         keepalive_seconds: float = 30.0,
         data_dir: str | Path | None = None,
         max_volume: int = 75,
+        poll_interval_seconds: float = 30.0,
     ):
         if isinstance(max_volume, bool) or not isinstance(max_volume, int) or not 0 <= max_volume <= 98:
             raise ValueError("max_volume must be an integer between 0 and 98")
         self.max_volume = max_volume
+        if (isinstance(poll_interval_seconds, bool) or not isinstance(poll_interval_seconds, (int, float))
+                or not math.isfinite(poll_interval_seconds) or poll_interval_seconds < 0):
+            raise ValueError("poll_interval_seconds must be finite and non-negative")
+        self.poll_interval_seconds = poll_interval_seconds
         self.address = address
         self.port = port
         self.timeout = timeout
@@ -193,9 +237,22 @@ class DenonClient:
         self._connected = False
         self._socket: socket.socket | None = None
         self._condition = threading.Condition()
-        self._send_lock = threading.Lock()
+        self._send_lock = threading.RLock()
         self._start_lock = threading.Lock()
-        self._lines: deque[tuple[int, str]] = deque(maxlen=200)
+        self._writer_lock = threading.Lock()
+        self._writer: threading.Thread | None = None
+        self._queue: list[_Request] = []
+        self._active: _Request | None = None
+        self._executing: _Request | None = None
+        self._generation = 0
+        self._last_received = time.monotonic()
+        self._received_valid = False
+        self._next_poll = float("inf")
+        self._refreshing = False
+        self._sync_pending = False
+        self._health_pending = False
+        self._foreground_epoch = 0
+        self._helpers = 0
         self._update_history: deque[dict[str, Any]] = deque(maxlen=HISTORY_SIZE)
         self._command_history: deque[dict[str, Any]] = deque(maxlen=HISTORY_SIZE)
         self._line_seq = 0
@@ -207,7 +264,7 @@ class DenonClient:
         self._volumes: dict[str, dict[str, float]] = {zone: {} for zone in ZONES}
         self._restores: dict[str, _VolumeRestore] = {}
         self._unconfirmed_inputs: dict[str, str] = {}
-        self._input_status_timers: dict[str, threading.Timer] = {}
+        self._input_status_timers: dict[str, _Request] = {}
         # Input each zone was on when it powered off; only used to pick the
         # volume to restore at the next power-on, never published.
         self._power_off_inputs: dict[str, str] = {}
@@ -223,6 +280,7 @@ class DenonClient:
             if self._thread is not None and self._thread.is_alive():
                 return
             self._stop.clear()
+            self._ensure_writer()
             self._thread = threading.Thread(target=self._run, name="denon-telnet", daemon=True)
             self._thread.start()
 
@@ -231,11 +289,15 @@ class DenonClient:
         with self._condition:
             self._cancel_restores()
             self._cancel_input_status_queries()
+            self._invalidate_requests()
             sock = self._socket
+            self._condition.notify_all()
         if sock is not None:
             self._shutdown(sock)
         if self._thread is not None:
             self._thread.join(timeout=5)
+        if self._writer is not None:
+            self._writer.join(timeout=5)
 
     @property
     def connected(self) -> bool:
@@ -244,28 +306,37 @@ class DenonClient:
     def wait_connected(self, timeout: float) -> bool:
         self.start()
         with self._condition:
-            return self._condition.wait_for(lambda: self._connected, timeout)
+            self._condition.wait_for(lambda: self._connected or self._stop.is_set(), timeout)
+            return self._connected and not self._stop.is_set()
 
     def _run(self) -> None:
+        failures = 0
         while not self._stop.is_set():
             try:
                 sock = socket.create_connection((self.address, self.port), self.timeout)
             except OSError as err:
                 LOGGER.warning("Denon Telnet connection to %s:%d failed: %s", self.address, self.port, err)
-                self._stop.wait(self.reconnect_delay)
+                failures += 1
+                self._stop.wait(_backoff(self.reconnect_delay, failures))
                 continue
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
             sock.settimeout(min(1.0, self.keepalive_seconds))
             with self._condition:
+                if self._stop.is_set():
+                    sock.close()
+                    return
                 self._socket = sock
                 self._connected = True
+                self._generation += 1
+                self._last_received = time.monotonic()
+                self._received_valid = False
+                self._sync_pending = True
+                self._next_poll = self._last_received + self.poll_interval_seconds if self.poll_interval_seconds else float("inf")
+                self._begin_refresh(startup=True)
                 self._condition.notify_all()
             LOGGER.info("Connected to Denon AVR at %s:%d", self.address, self.port)
             self._notify()
             try:
-                for query in STATUS_QUERIES:
-                    if not self.send(query):
-                        break
                 self._read_loop(sock)
             except OSError as err:
                 if not self._stop.is_set():
@@ -274,6 +345,7 @@ class DenonClient:
                 with self._condition:
                     self._cancel_restores()
                     self._cancel_input_status_queries()
+                    self._invalidate_requests()
                     self._unconfirmed_inputs.clear()
                     self._socket = None
                     self._connected = False
@@ -282,33 +354,24 @@ class DenonClient:
                     self._condition.notify_all()
                 sock.close()
                 self._notify()
-            self._stop.wait(self.reconnect_delay)
+            failures = 1 if self._received_valid else failures + 1
+            self._stop.wait(_backoff(self.reconnect_delay, failures))
 
     def _read_loop(self, sock: socket.socket) -> None:
         buffer = ""
-        last_activity = time.monotonic()
-        probed = False
         while not self._stop.is_set():
             try:
                 chunk = sock.recv(4096)
             except socket.timeout:
-                idle = time.monotonic() - last_activity
-                if idle >= self.keepalive_seconds * 2:
-                    raise ConnectionError("AVR stopped responding")
-                if idle >= self.keepalive_seconds and not probed:
-                    probed = True
-                    self.send("ZM?")
                 continue
             if not chunk:
                 raise ConnectionError("connection closed by AVR")
-            last_activity = time.monotonic()
-            probed = False
             buffer += chunk.decode("ascii", errors="replace")
             *lines, buffer = buffer.split("\r")
             for line in lines:
                 line = line.strip()
                 if line:
-                    self._handle_line(line)
+                    self._handle_line(line, sock)
             if len(buffer) > 4096:
                 buffer = ""
 
@@ -318,6 +381,274 @@ class DenonClient:
             sock.shutdown(socket.SHUT_RDWR)
         except OSError:
             pass
+
+    # One writer schedules all work; the reader never waits for a reply.
+
+    def _ensure_writer(self) -> None:
+        with self._writer_lock:
+            if self._writer is None or not self._writer.is_alive():
+                self._writer = threading.Thread(target=self._writer_loop, name="denon-writer", daemon=True)
+                self._writer.start()
+
+    def _complete(self, request: _Request, ok: bool) -> None:
+        if request.done:
+            return
+        request.ok, request.done = ok, True
+        self._condition.notify_all()
+        if request.callback is not None:
+            request.callback(request)
+
+    def _invalidate_requests(self) -> None:
+        self._generation += 1
+        requests, self._queue = self._queue, []
+        if self._active is not None:
+            requests.append(self._active)
+            self._active = None
+        if self._executing is not None:
+            requests.append(self._executing)
+        self._refreshing = False
+        self._health_pending = False
+        for request in requests:
+            request.cancel()
+            self._complete(request, False)
+
+    def _enqueue(self, request: _Request, delay: float = 0.0) -> _Request:
+        with self._condition:
+            now = time.monotonic()
+            request.generation = self._generation
+            request.interval = delay
+            request.due = now + delay
+            if not request.deadline:
+                budget = self.timeout * request.max_attempts + sum(
+                    min(BACKOFF_CAP_SECONDS, 0.25 * 2 ** attempt)
+                    for attempt in range(request.max_attempts - 1)
+                )
+                request.deadline = request.due + budget
+            if self._stop.is_set() or len(self._queue) >= QUEUE_LIMIT:
+                LOGGER.warning("AVR request %r rejected: stopped or queue full", request.command)
+                self._record_command(request.command, False, "stopped or queue full")
+                self._complete(request, False)
+                return request
+            if request.priority == 0:
+                self._foreground_epoch += 1
+            self._queue.append(request)
+            self._condition.notify_all()
+        self._ensure_writer()
+        return request
+
+    def _wait_request(self, request: _Request) -> bool:
+        with self._condition:
+            remaining = max(0.0, request.deadline - time.monotonic())
+            if not self._condition.wait_for(lambda: request.done or self._stop.is_set(), remaining):
+                request.cancel()
+                LOGGER.warning("AVR request %r exceeded its deadline", request.command)
+                self._record_command(request.command, False, "deadline exceeded")
+                self._complete(request, False)
+            if request.error is not None:
+                raise request.error
+            return request.ok
+
+    def _busy(self) -> bool:
+        return bool(self._helpers or
+                    any(not request.done and not request.cancelled and request.priority < 2
+                        for request in (*self._queue, self._active, self._executing) if request is not None))
+
+    def _valid(self, request: _Request, *, check_guard: bool = True) -> bool:
+        return (not request.cancelled and not self._stop.is_set()
+                and request.generation == self._generation
+                and (not check_guard or request.guard is None or request.guard()))
+
+    def _query_request(self, command: str, *, priority: int = 0, bundle: bool = False,
+                       callback: Callable[[_Request], None] | None = None,
+                       guard: Callable[[], bool] | None = None) -> _Request:
+        if "\r" in command or "\n" in command:
+            raise ValueError("command must not contain line breaks")
+        command.encode("ascii")
+        with self._condition:
+            if priority > 0:
+                for existing in (*self._queue, self._active, self._executing):
+                    if (existing is not None and existing.query and not existing.done
+                            and self._valid(existing) and existing.command == command
+                            and existing.bundle == bundle and existing.priority == priority
+                            and existing.callback is callback and existing.guard is guard):
+                        return existing
+            return self._enqueue(_Request(
+                command=command, query=True, bundle=bundle, priority=priority,
+                max_attempts=QUERY_ATTEMPTS, callback=callback, guard=guard,
+            ))
+
+    def _begin_refresh(self, startup: bool = False) -> None:
+        if self._refreshing:
+            return
+        self._refreshing = True
+        generation, epoch = self._generation, self._foreground_epoch
+        input_confirmed = False
+        commands = deque(("ZM?", "Z2?", "Z3?"))
+        if startup:
+            commands.extend(("MU?", "MS?", "Z2MU?", "Z3MU?"))
+
+        def valid() -> bool:
+            return (generation == self._generation and epoch == self._foreground_epoch
+                    and not self._stop.is_set() and not self._busy())
+
+        def advance(previous: _Request | None = None) -> None:
+            nonlocal input_confirmed
+            if not valid():
+                self._refreshing = False
+                return
+            if (previous is not None and previous.ok and previous.command == "ZM?"
+                    and self._zones["z1"].power == "on"):
+                commands.extend(("SI?", "MV?"))
+            if previous is not None and previous.command == "SI?":
+                reply = previous.replies.get("input")
+                input_confirmed = previous.ok and reply == f"SI{self._zones['z1'].input}"
+            while commands:
+                command = commands.popleft()
+                if command in {"SI?", "MV?"} and self._zones["z1"].power != "on":
+                    continue
+                if command == "MV?" and not input_confirmed:
+                    continue
+                self._query_request(
+                    command, priority=2, bundle=command in {"Z2?", "Z3?"},
+                    callback=advance, guard=valid,
+                )
+                return
+            self._refreshing = False
+            if startup:
+                self._sync_pending = False
+
+        advance()
+
+    def _maintenance(self, now: float) -> None:
+        if not self._connected or self._stop.is_set():
+            return
+        if self._sync_pending and not self._refreshing and not self._busy():
+            self._begin_refresh(startup=True)
+        if now >= self._next_poll:
+            self._next_poll = now + self.poll_interval_seconds if self.poll_interval_seconds else float("inf")
+            if not self._busy():
+                self._begin_refresh()
+        if (now - self._last_received >= self.keepalive_seconds
+                and not self._busy() and not self._health_pending):
+            self._health_pending = True
+            def health_complete(request: _Request) -> None:
+                self._health_pending = False
+                if (not request.ok and request.attempts >= request.max_attempts
+                        and self._socket is not None and not self._stop.is_set()
+                        and request.generation == self._generation
+                        and time.monotonic() - self._last_received >= self.keepalive_seconds):
+                    LOGGER.warning("AVR stopped responding to health queries")
+                    sock = self._socket
+                    self._socket = None
+                    self._connected = False
+                    self._invalidate_requests()
+                    self._shutdown(sock)
+            self._query_request("ZM?", priority=2, callback=health_complete,
+                                guard=lambda: not self._busy())
+
+    def _writer_loop(self) -> None:
+        while not self._stop.is_set():
+            with self._condition:
+                now = time.monotonic()
+                active = self._active
+                if active is not None:
+                    if not self._valid(active, check_guard=False) or now >= active.deadline:
+                        self._active = None
+                        self._complete(active, False)
+                    elif active.response_ready:
+                        self._active = None
+                        self._complete(active, True)
+                    elif now >= active.sent_at + self.timeout:
+                        self._active = None
+                        if active.attempts < active.max_attempts and len(self._queue) < QUEUE_LIMIT:
+                            active.due = now + _backoff(0.25, active.attempts)
+                            self._queue.append(active)
+                            self._condition.notify_all()
+                        else:
+                            reason = "queue full" if len(self._queue) >= QUEUE_LIMIT else "no reply"
+                            LOGGER.warning("AVR query %r failed after %d attempts: %s",
+                                           active.command, active.attempts, reason)
+                            self._record_command(active.command, False, reason)
+                            self._complete(active, False)
+                for request in list(self._queue):
+                    if not self._valid(request) or now >= request.deadline:
+                        self._queue.remove(request)
+                        if now >= request.deadline and not request.cancelled:
+                            LOGGER.warning("AVR request %r expired in queue", request.command)
+                            self._record_command(request.command, False, "expired in queue")
+                        self._complete(request, False)
+                self._maintenance(now)
+                eligible = [request for request in self._queue if request.due <= now]
+                if self._active is not None or not eligible:
+                    self._condition.wait(0.02)
+                    continue
+                request = min(eligible, key=lambda item: item.priority)
+                self._queue.remove(request)
+                self._executing = request
+            try:
+                if request.action is not None:
+                    request.action()
+                    with self._condition:
+                        self._complete(request, True)
+                else:
+                    self._write(request)
+            except ValueError as err:
+                LOGGER.warning("AVR request %r failed validation: %s", request.command, err)
+                with self._condition:
+                    request.error = err
+                    self._complete(request, False)
+            finally:
+                with self._condition:
+                    self._executing = None
+                    self._condition.notify_all()
+
+    def _write(self, request: _Request) -> None:
+        with self._send_lock:
+            wait = self._last_send + COMMAND_INTERVAL_SECONDS - time.monotonic()
+            if wait > 0:
+                self._stop.wait(wait)
+            with self._condition:
+                sock = self._socket
+                if sock is None or not self._valid(request):
+                    self._complete(request, False)
+                    return
+                command = self.limit_volume_command(request.command)
+                request.command = command
+                request.start_seq = self._line_seq
+                request.sent_at = time.monotonic()
+                request.attempts += 1
+                request.replies.clear()
+                request.response_ready = False
+                if request.query:
+                    self._active = request
+                if request.track:
+                    self._track_command(command, request.suppress_power_restore)
+            update = describe_update(command)
+            if update is not None and update["event"] == "volume":
+                LOGGER.debug("Sending command to Denon AVR: %r (volume=%s, MAX_VOLUME=%s)",
+                             command, update["value"], self.max_volume)
+            else:
+                LOGGER.debug("Sending command to Denon AVR: %r", command)
+            try:
+                sock.sendall((command + "\r").encode("ascii"))
+            except OSError as err:
+                LOGGER.warning("Denon Telnet command %r failed: %s", command, err)
+                self._record_command(command, False, str(err))
+                with self._condition:
+                    if self._socket is sock and request.generation == self._generation:
+                        self._cancel_restores("command send failed")
+                        self._socket = None
+                        self._connected = False
+                        self._invalidate_requests()
+                    self._complete(request, False)
+                self._shutdown(sock)
+            else:
+                self._record_command(command, True, request.note)
+                if not request.query:
+                    with self._condition:
+                        self._complete(request, True)
+            finally:
+                self._last_send = time.monotonic()
 
     # State tracking ------------------------------------------------------
 
@@ -359,28 +690,85 @@ class DenonClient:
             except Exception:  # pragma: no cover - defensive
                 LOGGER.exception("Denon state listener failed")
 
-    def _handle_line(self, line: str) -> None:
+    def _handle_line(self, line: str, source: socket.socket | None = None) -> None:
         LOGGER.debug("Received reply from Denon AVR: %r", line)
         with self._condition:
+            if source is not None and self._socket is not source:
+                return
             self._line_seq += 1
-            self._lines.append((self._line_seq, line))
             update = describe_update(line)
+            self._last_received = time.monotonic()
+            if update is not None or line.startswith("MS"):
+                self._received_valid = True
             if update is not None:
                 self._update_history.append({"time": time.time(), "line": line, **update})
-            head, value = line[:2], line[2:]
-            zone = "z1" if head == "SI" else head.lower()
-            pending = self._restores.get(zone)
-            superseded = (pending is not None and value != pending.target
-                          and value in self._superseded_inputs.get(zone, set()))
-            if superseded:
-                self._superseded_inputs[zone].discard(value)
-                changed = False
-            else:
-                changed = self._apply(line)
-                self._volume_event(line)
+            active = self._active
+            staged = False
+            changed = False
+            if active is not None and self._line_seq > active.start_seq and self._matches(active, line):
+                key = update["event"] if update is not None else "reply"
+                active.replies[key] = line
+                if active.bundle:
+                    staged = True
+                    power_line = active.replies.get("power", "")
+                    if power_line.endswith("OFF"):
+                        active.response_ready = True
+                        changed = self._accept_line(power_line)
+                    elif power_line.endswith("ON"):
+                        changed = self._accept_line(power_line)
+                        if "input" in active.replies:
+                            changed = self._accept_line(active.replies["input"]) or changed
+                            if "volume" in active.replies:
+                                changed = self._accept_line(active.replies["volume"]) or changed
+                                active.response_ready = True
+                else:
+                    active.response_ready = True
+            if not staged:
+                changed = self._accept_line(line) or changed
             self._condition.notify_all()
         if changed:
             self._notify()
+
+    @staticmethod
+    def _matches(request: _Request, line: str) -> bool:
+        update = describe_update(line)
+        command = request.command
+        if command == "MS?":
+            return line.startswith("MS") and len(line) > 2
+        if command == "PW?":
+            return line in {"PWON", "PWSTANDBY"}
+        known = {"ZM?", "SI?", "MV?", "MU?", "Z2?", "Z3?", "Z2MU?", "Z3MU?"}
+        if command not in known:
+            return line.startswith(command[:-1]) and len(line) >= len(command)
+        if update is None:
+            return False
+        if command in {"Z2?", "Z3?"}:
+            return (update["zone"] == command[:2].lower()
+                    and update["event"] in ({"power", "input", "volume"} if request.bundle else {"power"}))
+        expected = {
+            "ZM?": ("z1", "power"), "SI?": ("z1", "input"),
+            "MV?": ("z1", "volume"), "MU?": ("z1", "mute"),
+            "Z2MU?": ("z2", "mute"), "Z3MU?": ("z3", "mute"),
+        }.get(command)
+        return expected == (update["zone"], update["event"])
+
+    def _accept_line(self, line: str) -> bool:
+        update = describe_update(line)
+        if (update is not None and update["zone"] in ZONES
+                and update["event"] in {"input", "volume"}
+                and self._zones[update["zone"]].power == "off"):
+            return False
+        head, value = line[:2], line[2:]
+        zone = "z1" if head == "SI" else head.lower()
+        pending = self._restores.get(zone)
+        superseded = (pending is not None and value != pending.target
+                      and value in self._superseded_inputs.get(zone, set()))
+        if superseded:
+            self._superseded_inputs[zone].discard(value)
+            return False
+        changed = self._apply(line)
+        self._volume_event(line)
+        return changed
 
     # Volume memory --------------------------------------------------------
 
@@ -467,15 +855,19 @@ class DenonClient:
 
     def _schedule_input_status_query(self, zone: str) -> None:
         self._cancel_input_status_query(zone)
-        timer: threading.Timer
-        timer = threading.Timer(
-            INPUT_STATUS_TIMEOUT_SECONDS, lambda: self._query_input_status(zone, timer)
-        )
-        timer.daemon = True
-        self._input_status_timers[zone] = timer
-        timer.start()
 
-    def _query_input_status(self, zone: str, timer: threading.Timer) -> None:
+        def finished(request: _Request) -> None:
+            if not request.ok and self._input_status_timers.get(zone) is request:
+                self._input_status_timers.pop(zone)
+
+        timer = _Request(
+            priority=1, action=lambda: self._query_input_status(zone, timer),
+            callback=finished,
+        )
+        self._input_status_timers[zone] = timer
+        self._enqueue(timer, INPUT_STATUS_TIMEOUT_SECONDS)
+
+    def _query_input_status(self, zone: str, timer: _Request) -> None:
         with self._condition:
             if self._input_status_timers.get(zone) is not timer or self._stop.is_set():
                 return
@@ -483,14 +875,24 @@ class DenonClient:
         query = "SI?" if zone == "z1" else f"{zone.upper()}?"
         LOGGER.info("No input status received from AVR for %s within %ss; querying once",
                     zone.upper(), INPUT_STATUS_TIMEOUT_SECONDS)
-        self.send(query)
+        self._query_request(query, priority=1,
+                            guard=lambda: self._zones[zone].power != "off")
 
     def _schedule_restore(self, zone: str, pending: _VolumeRestore, delay: float) -> None:
         if pending.timer is not None:
             pending.timer.cancel()
-        pending.timer = threading.Timer(delay, self._restore_volume, args=(zone, pending))
-        pending.timer.daemon = True
-        pending.timer.start()
+
+        def finished(request: _Request) -> None:
+            if (not request.ok and pending.timer is request
+                    and self._restores.get(zone) is pending):
+                self._cancel_restore(zone, "scheduled restore could not run")
+
+        pending.timer = _Request(
+            priority=1, action=lambda: self._restore_volume(zone, pending),
+            guard=lambda: self._restores.get(zone) is pending,
+            callback=finished,
+        )
+        self._enqueue(pending.timer, delay)
 
     def _track_command(self, command: str, suppress_power_restore: bool) -> None:
         if command == "PWSTANDBY":
@@ -615,6 +1017,13 @@ class DenonClient:
         self._remember_volume(zone, volume)
 
     def _restore_volume(self, zone: str, pending: _VolumeRestore) -> None:
+        if threading.current_thread() is not self._writer:
+            request = self._enqueue(_Request(
+                priority=1, action=lambda: self._restore_volume(zone, pending),
+                guard=lambda: self._restores.get(zone) is pending,
+            ))
+            self._wait_request(request)
+            return
         # Use the normal command lock so cancellation and restoration cannot
         # race a newer input/manual-volume command onto the wire.
         with self._send_lock:
@@ -649,37 +1058,30 @@ class DenonClient:
                 if volume != saved:
                     LOGGER.info("Saved volume %s for %s input %s exceeds MAX_VOLUME; restoring %s",
                                 saved, zone.upper(), pending.target, volume)
-                sock = self._socket
-                if sock is None:
+                if self._socket is None:
                     LOGGER.info("Cannot restore %s volume for input %s: AVR not connected",
                                 zone.upper(), pending.target)
                     self._cancel_restore(zone, "not connected")
-                    return
-            wait = self._last_send + COMMAND_INTERVAL_SECONDS - time.monotonic()
-            if wait > 0:
-                time.sleep(wait)
-            with self._condition:
-                if self._restores.get(zone) is not pending or self._stop.is_set():
                     return
                 pending.restoring = volume
                 command = build_zone_command(zone, "volume", volume)
                 LOGGER.info("Restoring saved volume %s for %s input %s", volume, zone.upper(), pending.target)
                 LOGGER.debug("Sending volume restore command to Denon AVR: %r", command)
-                try:
-                    sock.sendall((command + "\r").encode("ascii"))
-                except OSError as err:
-                    LOGGER.warning("Volume restore command %r failed: %s", command, err)
-                    self._record_command(command, False, "volume restore")
+                request = _Request(
+                    command=command, priority=1, generation=self._generation,
+                    track=False, note="volume restore",
+                    guard=lambda: self._restores.get(zone) is pending,
+                )
+            self._write(request)
+            with self._condition:
+                if not request.ok:
                     self._cancel_restore(zone, "send failed")
-                    self._shutdown(sock)
                 else:
                     pending.attempts += 1
-                    self._record_command(command, True, "volume restore")
-                    self._schedule_restore(
-                        zone, pending, VOLUME_RESTORE_RETRY_SECONDS * 2 ** (pending.attempts - 1)
-                    )
-                finally:
-                    self._last_send = time.monotonic()
+                    if self._restores.get(zone) is pending:
+                        self._schedule_restore(
+                            zone, pending, _backoff(VOLUME_RESTORE_RETRY_SECONDS, pending.attempts)
+                        )
 
     def _set(self, zone: str, field: str, value: Any) -> bool:
         state = self._zones[zone]
@@ -762,61 +1164,25 @@ class DenonClient:
         """Send a raw command over the persistent connection."""
         if "\r" in command or "\n" in command:
             raise ValueError("command must not contain line breaks")
-        command = self.limit_volume_command(command)
-        payload = (command + "\r").encode("ascii")
+        self.limit_volume_command(command)
+        (command + "\r").encode("ascii")
         if not self.wait_connected(self.timeout):
             LOGGER.warning("Denon Telnet command %r failed: not connected", command)
             self._record_command(command, False, "not connected")
             return False
-        with self._send_lock:
-            with self._condition:
-                sock = self._socket
-            if sock is None:
-                LOGGER.warning("Denon Telnet command %r failed: not connected", command)
-                self._record_command(command, False, "not connected")
-                return False
-            wait = self._last_send + COMMAND_INTERVAL_SECONDS - time.monotonic()
-            if wait > 0:
-                time.sleep(wait)
-            update = describe_update(command)
-            if update is not None and update["event"] == "volume":
-                LOGGER.debug("Sending command to Denon AVR: %r (volume=%s, MAX_VOLUME=%s)",
-                             command, update["value"], self.max_volume)
-            else:
-                LOGGER.debug("Sending command to Denon AVR: %r", command)
-            try:
-                with self._condition:
-                    sock.sendall(payload)
-                    self._record_command(command, True)
-                    self._track_command(command, suppress_power_restore)
-            except OSError as err:
-                LOGGER.warning("Denon Telnet command %r failed: %s", command, err)
-                self._record_command(command, False, str(err))
-                with self._condition:
-                    self._cancel_restores("command send failed")
-                self._shutdown(sock)
-                return False
-            finally:
-                self._last_send = time.monotonic()
-        return True
+        request = self._enqueue(_Request(command=command, suppress_power_restore=suppress_power_restore))
+        return self._wait_request(request)
 
     def command(self, cmd: str, arg: str = "") -> list[str]:
         """Send a command; for queries (arg "?") wait for the matching reply."""
-        with self._condition:
-            start_seq = self._line_seq
-        if not self.send(f"{cmd}{arg}") or arg != "?":
+        if arg != "?":
+            self.send(f"{cmd}{arg}")
             return []
-        deadline = time.monotonic() + self.timeout
-        with self._condition:
-            while True:
-                for seq, line in self._lines:
-                    if seq > start_seq and line.startswith(cmd):
-                        return [line]
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    LOGGER.warning("No reply from Denon AVR for %r", f"{cmd}{arg}")
-                    return []
-                self._condition.wait(remaining)
+        if not self.wait_connected(self.timeout):
+            LOGGER.warning("Denon query %r failed: not connected", f"{cmd}{arg}")
+            return []
+        request = self._query_request(f"{cmd}{arg}")
+        return list(request.replies.values()) if self._wait_request(request) else []
 
     def power_state(self) -> str:
         for reply in self.command("ZM", "?"):
@@ -847,7 +1213,13 @@ class DenonClient:
 
     def power_on_and_configure(self, input_name: str, delay: float) -> None:
         with self._condition:
+            self._helpers += 1
             self._cancel_restore("z1", "power-on helper started")
-        self._send("ZMON", suppress_power_restore=True)
-        time.sleep(delay)
-        self.set_input(input_name)
+        try:
+            if self._send("ZMON", suppress_power_restore=True):
+                if not self._stop.wait(delay):
+                    self.set_input(input_name)
+        finally:
+            with self._condition:
+                self._helpers -= 1
+                self._condition.notify_all()

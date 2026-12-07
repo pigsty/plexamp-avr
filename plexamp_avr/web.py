@@ -255,7 +255,7 @@ class RequestHandler(BaseHTTPRequestHandler):
                 self._error(400, "key must be a supported remote control")
                 return
             if not self.app.avr.send(command):
-                self._error(503, "AVR is not connected")
+                self._error(503, "AVR command could not be sent")
                 return
             self._json(202, {"command": command})
             return
@@ -284,7 +284,7 @@ class RequestHandler(BaseHTTPRequestHandler):
             self._error(400, str(err))
             return
         if not self.app.avr.send(command):
-            self._error(503, "AVR is not connected")
+            self._error(503, "AVR command could not be sent")
             return
         if self.app.command_listener is not None and action in {"power", "input", "mute"}:
             if action == "power":

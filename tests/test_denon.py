@@ -4,7 +4,10 @@ import time
 import unittest
 from unittest.mock import Mock, patch
 
-from plexamp_avr.denon import DenonClient, build_zone_command, format_volume, normalize_zone, parse_volume
+from plexamp_avr.denon import (
+    DenonClient, _Request, _backoff, build_zone_command, format_volume, normalize_zone, parse_volume,
+)
+from plexamp_avr.webhooks import WebhookDispatcher
 
 
 class FakeAvrServer:
@@ -16,6 +19,12 @@ class FakeAvrServer:
         self.connections = []
         self.commands = []
         self.lock = threading.Condition()
+        self.replies = {
+            "ZM?": b"ZMON\r", "SI?": b"SIGAME\r", "MV?": b"MV20\rMVMAX 98\r",
+            "MU?": b"MUOFF\r", "MS?": b"MSMOVIE\r",
+            "Z2?": b"Z2OFF\rZ2CD\rZ230\r", "Z3?": b"Z3OFF\rZ3CD\rZ330\r",
+            "Z2MU?": b"Z2MUOFF\r", "Z3MU?": b"Z3MUOFF\r",
+        }
         threading.Thread(target=self._accept, daemon=True).start()
 
     def _accept(self):
@@ -45,9 +54,9 @@ class FakeAvrServer:
                 with self.lock:
                     self.commands.append(command)
                     self.lock.notify_all()
-                if command == "ZM?":
+                if command in self.replies:
                     try:
-                        connection.sendall(b"ZMON\r")
+                        connection.sendall(self.replies[command])
                     except OSError:
                         return
 
@@ -133,18 +142,42 @@ class DenonClientTests(unittest.TestCase):
         self.assertTrue(self.server.wait(lambda: "MV45" in self.server.commands))
         self.assertEqual(len(self.server.connections), 1)
 
+    def test_stop_wakes_callers_waiting_for_a_connection(self):
+        started = threading.Event()
+        results = []
+        with patch.object(self.client, "start", side_effect=started.set):
+            waiter = threading.Thread(target=lambda: results.append(self.client.wait_connected(5)))
+            waiter.start()
+            self.assertTrue(started.wait(1))
+            self.client.stop()
+            waiter.join(timeout=1)
+        self.assertFalse(waiter.is_alive())
+        self.assertEqual(results, [False])
+
     def test_events_update_zone_state_and_notify_listeners(self):
         snapshots = []
-        self.client.add_listener(snapshots.append)
+        notified = threading.Condition()
+
+        def listen(snapshot):
+            with notified:
+                snapshots.append(snapshot)
+                notified.notify_all()
+
+        self.client.add_listener(listen)
         self.assertTrue(self.client.wait_connected(2))
-        self.assertTrue(self.server.wait(lambda: len(self.server.connections) == 1))
+        with self.client._condition:
+            self.assertTrue(self.client._condition.wait_for(lambda: not self.client._sync_pending, 2))
         self.server.send(b"ZMON\rSICD\rMV455\rMVMAX 98\rMUON\rMSMOVIE\rZ2OFF\rZ2TUNER\rZ230\rZ2CVFL 50\rZ3MUOFF\r")
-        self.assertTrue(self.server.wait(lambda: snapshots and snapshots[-1]["zones"]["z3"]["muted"] is False))
+        with notified:
+            self.assertTrue(notified.wait_for(
+                lambda: snapshots[-1]["zones"]["z1"]["muted"] is True, 2))
         zones = self.client.snapshot()["zones"]
         self.assertEqual(zones["z1"], {"power": "on", "input": "CD", "volume": 45.5, "muted": True, "sound_mode": "MOVIE"})
-        self.assertEqual(zones["z2"], {"power": "off", "input": "TUNER", "volume": 30, "muted": None, "sound_mode": None})
+        self.assertEqual(zones["z2"], {"power": "off", "input": None, "volume": None, "muted": False, "sound_mode": None})
         self.server.send(b"PWSTANDBY\r")
-        self.assertTrue(self.server.wait(lambda: snapshots[-1]["zones"]["z1"]["power"] == "off"))
+        with notified:
+            self.assertTrue(notified.wait_for(
+                lambda: snapshots[-1]["zones"]["z1"]["power"] == "off", 2))
 
     def test_reconnects_after_connection_drops(self):
         self.assertTrue(self.client.wait_connected(2))
@@ -164,7 +197,9 @@ class DenonClientTests(unittest.TestCase):
         self.assertTrue(self.server.wait(lambda: len(self.server.connections) == 2))
         self.client._restore_volume("z1", pending)
         self.assertNotIn("z1", self.client._restores)
-        self.assertIsNone(self.client.snapshot()["zones"]["z1"]["input"])
+        with self.client._condition:
+            self.assertTrue(self.client._condition.wait_for(
+                lambda: self.client._zones["z1"].input == "GAME", 2))
         self.assertEqual(self.client._volumes["z1"]["CD"], 40)
 
 
@@ -174,13 +209,14 @@ class VolumeMemoryTests(unittest.TestCase):
         self.client._socket = Mock()
         self.client._connected = True
         self.client.wait_connected = Mock(return_value=True)
+        self.socket = self.client._socket
         self.addCleanup(self.client.stop)
         self.clock = patch("plexamp_avr.denon.COMMAND_INTERVAL_SECONDS", 0)
         self.clock.start()
         self.addCleanup(self.clock.stop)
 
     def commands(self):
-        return [call.args[0].decode().strip() for call in self.client._socket.sendall.call_args_list]
+        return [call.args[0].decode().strip() for call in self.socket.sendall.call_args_list]
 
     def observe(self, *lines):
         for line in lines:
@@ -244,7 +280,8 @@ class VolumeMemoryTests(unittest.TestCase):
 
     def test_restore_retries_with_backoff_up_to_three_attempts(self):
         self.seed()
-        with patch.object(self.client, "_schedule_restore") as schedule:
+        with patch.object(self.client, "_schedule_restore") as schedule, patch(
+                "plexamp_avr.denon.random.uniform", side_effect=lambda low, high: high):
             self.client.send("SICD")
             self.observe("SICD")
             for _ in range(4):
@@ -531,12 +568,34 @@ class VolumeMemoryTests(unittest.TestCase):
 
     def test_combined_helper_does_not_restore_outgoing_input(self):
         self.seed()
-        with patch("plexamp_avr.denon.time.sleep", side_effect=lambda delay: self.observe("ZMON", "MV60")):
-            self.client.power_on_and_configure("CD", .01)
+
+        def echo_power(payload):
+            if payload == b"ZMON\r":
+                self.observe("ZMON", "MV60")
+
+        self.socket.sendall.side_effect = echo_power
+        self.client.power_on_and_configure("CD", .01)
         self.assertEqual(self.commands(), ["ZMON", "SICD"])
         self.assertEqual(self.client._volumes["z1"], {"CD": 40, "TV": 20})
         self.finish()
         self.assertEqual(self.commands()[-1], "MV40")
+
+    def test_combined_helper_does_not_select_input_after_power_send_failure(self):
+        self.socket.sendall.side_effect = OSError("disconnected")
+        with self.assertLogs("plexamp_avr.denon", level="WARNING"):
+            self.client.power_on_and_configure("CD", 0)
+        self.assertEqual(self.commands(), ["ZMON"])
+        self.assertEqual(self.client._helpers, 0)
+
+    def test_stop_interrupts_power_on_delay_without_selecting_input(self):
+        helper = threading.Thread(target=self.client.power_on_and_configure, args=("CD", 5))
+        helper.start()
+        self.assertTrue(self.wait(lambda: "ZMON" in self.commands()))
+        self.client.stop()
+        helper.join(timeout=1)
+        self.assertFalse(helper.is_alive())
+        self.assertEqual(self.commands(), ["ZMON"])
+        self.assertEqual(self.client._helpers, 0)
 
     def test_restore_send_failure_is_handled(self):
         self.seed()
@@ -544,6 +603,30 @@ class VolumeMemoryTests(unittest.TestCase):
         self.client._socket.sendall.side_effect = OSError("disconnected")
         self.finish()
         self.assertNotIn("z1", self.client._restores)
+
+    def test_commands_and_restores_share_the_writer_thread(self):
+        threads = []
+        self.seed()
+        self.socket.sendall.side_effect = lambda payload: threads.append(threading.current_thread().name)
+        self.client.send("SICD")
+        self.finish()
+        self.assertEqual(threads, ["denon-writer", "denon-writer"])
+
+    def test_old_socket_write_failure_does_not_invalidate_new_connection(self):
+        new_socket = Mock()
+
+        def reconnect_then_fail(payload):
+            with self.client._condition:
+                self.client._socket = new_socket
+                self.client._generation += 1
+            raise OSError("old connection closed")
+
+        self.socket.sendall.side_effect = reconnect_then_fail
+        with self.assertLogs("plexamp_avr.denon", level="WARNING"):
+            self.assertFalse(self.client.send("MUON"))
+        self.assertIs(self.client._socket, new_socket)
+        self.assertTrue(self.client.connected)
+        self.assertEqual(new_socket.shutdown.call_count, 0)
 
     def test_restoration_preserves_command_spacing(self):
         self.seed()
@@ -572,9 +655,10 @@ class VolumeMemoryTests(unittest.TestCase):
         self.client.send("SICD")
         timer = self.client._input_status_timers["z1"]
 
-        timer.function(*timer.args)
-        timer.function(*timer.args)
+        self.client._query_input_status("z1", timer)
+        self.client._query_input_status("z1", timer)
 
+        self.assertTrue(self.wait(lambda: "SI?" in self.commands()))
         self.assertEqual(self.commands(), ["SICD", "SI?"])
 
     def test_input_status_cancels_delayed_query(self):
@@ -582,7 +666,7 @@ class VolumeMemoryTests(unittest.TestCase):
         timer = self.client._input_status_timers["z1"]
 
         self.observe("SICD")
-        timer.function(*timer.args)
+        self.client._query_input_status("z1", timer)
 
         self.assertEqual(self.commands(), ["SICD"])
 
@@ -592,18 +676,21 @@ class VolumeMemoryTests(unittest.TestCase):
         self.client.send("SITV")
         current_timer = self.client._input_status_timers["z1"]
 
-        previous_timer.function(*previous_timer.args)
+        self.client._query_input_status("z1", previous_timer)
         self.assertEqual(self.commands(), ["SICD", "SITV"])
 
-        current_timer.function(*current_timer.args)
+        self.client._query_input_status("z1", current_timer)
+
+        self.assertTrue(self.wait(lambda: "SI?" in self.commands()))
         self.assertEqual(self.commands(), ["SICD", "SITV", "SI?"])
 
     def test_power_on_queries_input_status_after_timeout(self):
         self.client.send("ZMON")
         timer = self.client._input_status_timers["z1"]
 
-        timer.function(*timer.args)
+        self.client._query_input_status("z1", timer)
 
+        self.assertTrue(self.wait(lambda: "SI?" in self.commands()))
         self.assertEqual(self.commands(), ["ZMON", "SI?"])
 
     def test_power_off_clears_input_but_next_power_on_restores_previous_input_volume(self):
@@ -666,6 +753,338 @@ class VolumeMemoryTests(unittest.TestCase):
             self.client.send("MV20")
         self.assertEqual(len(self.client.history()["updates"]), 25)
         self.assertEqual(len(self.client.history()["commands"]), 25)
+
+
+class SchedulerTests(unittest.TestCase):
+    def setUp(self):
+        spacing = patch("plexamp_avr.denon.COMMAND_INTERVAL_SECONDS", .001)
+        spacing.start()
+        self.addCleanup(spacing.stop)
+        self.server = FakeAvrServer()
+        self.addCleanup(self.server.close)
+        self.client = DenonClient(
+            "127.0.0.1", self.server.port, timeout=.15, reconnect_delay=.02,
+            poll_interval_seconds=0,
+        )
+        self.addCleanup(self.client.stop)
+        self.assertTrue(self.client.wait_connected(2))
+        self.assertTrue(self.wait(lambda: not self.client._sync_pending))
+
+    def wait(self, predicate, timeout=2):
+        with self.client._condition:
+            return self.client._condition.wait_for(predicate, timeout)
+
+    def tick(self):
+        with self.client._condition:
+            self.client._next_poll = time.monotonic()
+            self.client._maintenance(time.monotonic())
+            self.client._condition.notify_all()
+
+    def test_poll_refreshes_on_zones_and_orders_bundled_input_before_volume(self):
+        self.server.replies.update({
+            "ZM?": b"ZMOFF\r",
+            "Z2?": b"Z231\rZ2TV\rZ2ON\r",
+            "Z3?": b"Z3OFF\rZ3TV\rZ335\r",
+        })
+        self.client._handle_line("Z2ON")
+        self.client._handle_line("Z2CD")
+        self.client._handle_line("Z220")
+        baseline = len(self.server.commands)
+        self.tick()
+        self.assertTrue(self.wait(lambda: not self.client._refreshing))
+        self.assertEqual(self.server.commands[baseline:], ["ZM?", "Z2?", "Z3?"])
+        zones = self.client.snapshot()["zones"]
+        self.assertIsNone(zones["z1"]["input"])
+        self.assertEqual((zones["z2"]["input"], zones["z2"]["volume"]), ("TV", 31))
+        self.assertIsNone(zones["z3"]["input"])
+        self.assertIsNone(zones["z3"]["volume"])
+        self.assertEqual(self.client._volumes["z2"], {"CD": 20, "TV": 31})
+
+    def test_periodic_polling_runs_despite_continuous_events(self):
+        self.server.replies["SI?"] = b"SICD\r"
+        baseline = self.server.commands.count("ZM?")
+        with self.client._condition:
+            self.client.poll_interval_seconds = .04
+            self.client._next_poll = time.monotonic() + .04
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline and self.client._zones["z1"].input != "CD":
+            self.server.send(b"MUOFF\r")
+            time.sleep(.005)
+        self.assertEqual(self.client._zones["z1"].input, "CD")
+        self.assertGreater(self.server.commands.count("ZM?"), baseline)
+        self.assertEqual(len(self.server.connections), 1)
+
+    def test_poll_discovered_input_hook_fires_once_and_deduplicates_command_echo(self):
+        dispatcher = WebhookDispatcher(Mock())
+        dispatcher.trigger = Mock()
+        dispatcher.handle_snapshot({"zones": {}})
+        dispatcher.handle_snapshot(self.client.snapshot())
+        self.client.add_listener(dispatcher.handle_snapshot)
+        self.server.replies["SI?"] = b"SICD\r"
+        self.tick()
+        self.assertTrue(self.wait(lambda: not self.client._refreshing))
+        dispatcher.trigger.assert_called_once_with("z1", "input", "CD")
+        self.tick()
+        self.assertTrue(self.wait(lambda: not self.client._refreshing))
+        dispatcher.trigger.assert_called_once_with("z1", "input", "CD")
+        dispatcher.handle_command("z1", "input", "TV")
+        self.server.replies["SI?"] = b"SITV\r"
+        self.tick()
+        self.assertTrue(self.wait(lambda: not self.client._refreshing))
+        self.assertEqual(dispatcher.trigger.call_count, 2)
+
+    def test_reconnect_learning_does_not_fire_input_hook(self):
+        dispatcher = WebhookDispatcher(Mock())
+        dispatcher.trigger = Mock()
+        dispatcher.handle_snapshot(self.client.snapshot())
+        self.client.add_listener(dispatcher.handle_snapshot)
+        self.server.replies["SI?"] = b"SICD\r"
+        self.server.drop()
+        self.assertTrue(self.server.wait(lambda: len(self.server.connections) == 2))
+        self.assertTrue(self.wait(lambda: not self.client._sync_pending
+                                  and self.client._zones["z1"].input == "CD"))
+        dispatcher.trigger.assert_not_called()
+
+    def test_busy_tick_is_discarded_not_queued(self):
+        baseline = len(self.server.commands)
+        with self.client._condition:
+            self.client.poll_interval_seconds = 10
+            self.client._helpers += 1
+            self.tick()
+            self.client._helpers -= 1
+            self.client._maintenance(time.monotonic())
+            self.assertFalse(self.client._refreshing)
+            self.assertEqual(self.client._queue, [])
+        self.assertEqual(self.server.commands[baseline:], [])
+        self.tick()
+        self.assertTrue(self.wait(lambda: not self.client._refreshing))
+        self.assertEqual(self.server.commands[baseline:], ["ZM?", "Z2?", "Z3?", "SI?", "MV?"])
+
+    def test_foreground_command_abandons_remaining_poll_after_current_reply(self):
+        self.server.replies["ZM?"] = b""
+        baseline = len(self.server.commands)
+        self.tick()
+        self.assertTrue(self.server.wait(lambda: len(self.server.commands) > baseline))
+        request = self.client._enqueue(_Request(command="MUON"))
+        self.server.send(b"ZMON\r")
+        self.assertTrue(self.client._wait_request(request))
+        self.assertTrue(self.server.wait(lambda: "MUON" in self.server.commands[baseline:]))
+        self.assertTrue(self.wait(lambda: not self.client._refreshing))
+        self.assertEqual(self.server.commands[baseline:], ["ZM?", "MUON"])
+
+    def test_foreground_query_skips_poll_and_matches_only_valid_volume(self):
+        self.server.replies["MV?"] = b"MVMAX 98\r"
+        baseline = len(self.server.commands)
+        request = self.client._query_request("MV?")
+        self.assertTrue(self.server.wait(lambda: len(self.server.commands) > baseline))
+        self.tick()
+        self.assertFalse(self.client._refreshing)
+        self.assertFalse(request.done)
+        self.server.send(b"MV285\r")
+        self.assertTrue(self.client._wait_request(request))
+        self.assertEqual(request.replies, {"volume": "MV285"})
+        self.assertEqual(self.server.commands[baseline:], ["MV?"])
+
+    def test_query_ignores_reply_before_actual_dispatch(self):
+        self.server.replies["MV?"] = b""
+        baseline = len(self.server.commands)
+        with self.client._condition:
+            request = self.client._query_request("MV?")
+            self.client._handle_line("MV10")
+        self.assertTrue(self.server.wait(lambda: len(self.server.commands) > baseline))
+        self.assertFalse(request.done)
+        self.server.send(b"MV22\r")
+        self.assertTrue(self.client._wait_request(request))
+        self.assertEqual(request.replies, {"volume": "MV22"})
+
+    def test_status_query_retries_three_times_with_backoff(self):
+        self.server.replies["MV?"] = b"MVMAX 98\r"
+        delays = []
+
+        def backoff(base, attempt):
+            delays.append((base, attempt))
+            return .005 * 2 ** (attempt - 1)
+
+        with patch("plexamp_avr.denon._backoff", side_effect=backoff), self.assertLogs(
+                "plexamp_avr.denon", level="WARNING"):
+            self.assertEqual(self.client.command("MV", "?"), [])
+        self.assertEqual(self.server.commands.count("MV?"), 4)  # startup plus three attempts
+        self.assertEqual(delays, [(.25, 1), (.25, 2)])
+
+    def test_fragmented_bundle_waits_for_power_and_both_fields(self):
+        self.server.replies["Z2?"] = b""
+        baseline = self.server.commands.count("Z2?")
+        self.tick()
+        self.assertTrue(self.server.wait(lambda: self.server.commands.count("Z2?") > baseline))
+        self.server.send(b"Z231\rZ2T")
+        self.assertTrue(self.wait(lambda: self.client._active is not None
+                                  and "volume" in self.client._active.replies))
+        self.assertIsNone(self.client._zones["z2"].input)
+        self.server.send(b"V\rZ2ON\r")
+        self.assertTrue(self.wait(lambda: not self.client._refreshing))
+        self.assertEqual(self.client._zones["z2"].input, "TV")
+        self.assertEqual(self.client._volumes["z2"]["TV"], 31)
+
+    def test_power_off_mid_refresh_skips_z1_followups(self):
+        self.server.replies["Z2?"] = b""
+        baseline = len(self.server.commands)
+        self.tick()
+        self.assertTrue(self.server.wait(lambda: "Z2?" in self.server.commands[baseline:]))
+        self.server.send(b"ZMOFF\rZ2OFF\r")
+        self.assertTrue(self.wait(lambda: not self.client._refreshing))
+        self.assertEqual(self.server.commands[baseline:], ["ZM?", "Z2?", "Z3?"])
+
+    def test_missing_main_input_reply_does_not_assign_volume_to_stale_input(self):
+        self.server.replies["SI?"] = b""
+        self.server.replies["MV?"] = b"MV90\r"
+        baseline = len(self.server.commands)
+        with self.client._condition:
+            self.client.timeout = .03
+        with patch("plexamp_avr.denon._backoff", return_value=.005), self.assertLogs(
+                "plexamp_avr.denon", level="WARNING"):
+            self.tick()
+            self.assertTrue(self.wait(lambda: not self.client._refreshing))
+        self.assertNotIn("MV?", self.server.commands[baseline:])
+        self.assertEqual(self.client._volumes["z1"]["GAME"], 20)
+
+    def test_bundled_input_is_published_without_waiting_for_volume(self):
+        self.server.replies["Z2?"] = b"Z2ON\rZ2TV\r"
+        self.tick()
+        self.assertTrue(self.wait(lambda: self.client._zones["z2"].input == "TV"))
+        self.assertIsNone(self.client._zones["z2"].volume)
+        self.server.send(b"Z231\r")
+        self.assertTrue(self.wait(lambda: not self.client._refreshing))
+        self.assertEqual(self.client._volumes["z2"]["TV"], 31)
+
+    def test_disconnected_generation_does_not_replay_queued_user_command(self):
+        self.server.replies["MV?"] = b""
+        baseline = len(self.server.commands)
+        query = self.client._query_request("MV?")
+        self.assertTrue(self.server.wait(lambda: len(self.server.commands) > baseline))
+        command = self.client._enqueue(_Request(command="MUON"))
+        self.server.drop()
+        self.assertFalse(self.client._wait_request(query))
+        self.assertFalse(self.client._wait_request(command))
+        self.assertTrue(self.server.wait(lambda: len(self.server.connections) == 2))
+        self.assertNotIn("MUON", self.server.commands[baseline:])
+
+    def test_stop_wakes_query_waiter_and_cancels_delayed_work(self):
+        self.server.replies["MV?"] = b""
+        query = self.client._query_request("MV?")
+        delayed = self.client._enqueue(_Request(command="MUON"), delay=10)
+        self.client.stop()
+        self.assertFalse(self.client._wait_request(query))
+        self.assertFalse(self.client._wait_request(delayed))
+        self.assertFalse(self.client._writer.is_alive())
+        self.assertFalse(self.client._thread.is_alive())
+        self.assertNotIn("MUON", self.server.commands)
+
+    def test_queue_overflow_and_expiry_fail_without_sending(self):
+        with self.client._condition, self.assertLogs("plexamp_avr.denon", level="WARNING"):
+            for _ in range(100):
+                self.client._enqueue(_Request(command="MUON", priority=1), delay=10)
+            rejected = self.client._enqueue(_Request(command="MUON"))
+        self.assertTrue(rejected.done)
+        self.assertFalse(rejected.ok)
+        for request in self.client._queue:
+            request.cancel()
+        self.assertTrue(self.wait(lambda: not self.client._queue))
+        with self.assertLogs("plexamp_avr.denon", level="WARNING"):
+            expired = self.client._enqueue(_Request(
+                command="MUON", deadline=time.monotonic() + .03,
+            ), delay=10)
+            self.assertFalse(self.client._wait_request(expired))
+        self.assertNotIn("MUON", self.server.commands)
+
+    def test_runnable_foreground_commands_keep_fifo_order_ahead_of_background(self):
+        baseline = len(self.server.commands)
+        with self.client._condition:
+            background = self.client._enqueue(_Request(command="MSMOVIE", priority=2))
+            first = self.client._enqueue(_Request(command="MUON"))
+            second = self.client._enqueue(_Request(command="MUOFF"))
+        for request in (first, second, background):
+            self.assertTrue(self.client._wait_request(request))
+        self.assertTrue(self.server.wait(lambda: len(self.server.commands) >= baseline + 3))
+        self.assertEqual(self.server.commands[baseline:], ["MUON", "MUOFF", "MSMOVIE"])
+
+    def test_backoff_remains_capped_and_jittered_after_many_failures(self):
+        with patch("plexamp_avr.denon.random.uniform", side_effect=lambda low, high: low) as jitter:
+            self.assertEqual(_backoff(2, 1000), 24)
+        jitter.assert_called_once_with(24, 30)
+
+    def test_new_foreground_work_cancels_background_query_retry(self):
+        self.server.replies["ZM?"] = b""
+        baseline = len(self.server.commands)
+        with patch("plexamp_avr.denon._backoff", return_value=.2):
+            self.tick()
+            self.assertTrue(self.wait(lambda: any(
+                request.command == "ZM?" and request.attempts == 1
+                for request in self.client._queue)))
+            self.assertTrue(self.client.send("MUON"))
+            self.assertTrue(self.wait(lambda: not self.client._refreshing))
+        self.assertTrue(self.server.wait(lambda: "MUON" in self.server.commands[baseline:]))
+        self.assertEqual(self.server.commands[baseline:], ["ZM?", "MUON"])
+
+    def test_invalid_queries_cannot_inject_commands(self):
+        with self.assertRaises(ValueError):
+            self.client.command("ZM\rZMOFF", "?")
+
+    def test_identical_background_queries_coalesce_but_foreground_callers_do_not(self):
+        self.server.replies["MV?"] = b""
+        baseline = len(self.server.commands)
+        with self.client._condition:
+            first = self.client._query_request("MV?", priority=1)
+            duplicate = self.client._query_request("MV?", priority=1)
+        self.assertIs(first, duplicate)
+        self.assertTrue(self.server.wait(lambda: len(self.server.commands) > baseline))
+        with self.client._condition:
+            foreground = self.client._query_request("MV?")
+        self.assertIsNot(first, foreground)
+        self.server.send(b"MV21\r")
+        self.assertTrue(self.client._wait_request(first))
+        self.assertTrue(self.server.wait(lambda: len(self.server.commands) >= baseline + 2))
+        self.server.send(b"MV22\r")
+        self.assertTrue(self.client._wait_request(foreground))
+        self.assertEqual(first.replies, {"volume": "MV21"})
+        self.assertEqual(foreground.replies, {"volume": "MV22"})
+
+    def test_disabled_polls_still_probe_liveness_but_not_while_busy(self):
+        baseline = len(self.server.commands)
+        with self.client._condition:
+            self.client.keepalive_seconds = .02
+            self.client._helpers += 1
+        time.sleep(.1)
+        self.assertEqual(self.server.commands[baseline:], [])
+        self.assertEqual(len(self.server.connections), 1)
+        with self.client._condition:
+            self.client._helpers -= 1
+            self.client._condition.notify_all()
+        self.assertTrue(self.server.wait(lambda: len(self.server.commands) > baseline))
+        self.assertEqual(set(self.server.commands[baseline:]), {"ZM?"})
+        self.assertEqual(len(self.server.connections), 1)
+
+    def test_silent_periodic_polls_do_not_starve_connection_health_checks(self):
+        for command in self.server.replies:
+            self.server.replies[command] = b""
+        with self.client._condition:
+            self.client.timeout = .03
+            self.client.poll_interval_seconds = .03
+            self.client.keepalive_seconds = .03
+            self.client._next_poll = time.monotonic()
+        with patch("plexamp_avr.denon._backoff", return_value=.005), self.assertLogs(
+                "plexamp_avr.denon", level="WARNING"):
+            self.assertTrue(self.server.wait(lambda: len(self.server.connections) >= 2))
+
+    def test_ambiguous_failure_is_not_replayed(self):
+        original_socket = self.client._socket
+        with patch.object(self.client, "_socket") as sock:
+            sock.sendall.side_effect = OSError("ambiguous write")
+            with self.assertLogs("plexamp_avr.denon", level="WARNING"):
+                self.assertFalse(self.client.send("MUON"))
+            self.assertEqual(sock.sendall.call_count, 1)
+        # Restore the real socket so stop() also wakes the reader.
+        self.client._socket = original_socket
+        original_socket.shutdown(socket.SHUT_RDWR)
 
 
 if __name__ == "__main__":

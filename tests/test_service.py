@@ -1,8 +1,9 @@
 import unittest
+from unittest.mock import patch
 
 from plexamp_avr.config import Config
 from plexamp_avr.plexamp import PlaybackState
-from plexamp_avr.service import AvrController
+from plexamp_avr.service import AvrController, build_controller
 
 
 class FakeClock:
@@ -44,6 +45,11 @@ class FakeAvr:
 
 
 class ServiceTests(unittest.TestCase):
+    def test_controller_passes_poll_interval_to_client(self):
+        with patch("plexamp_avr.service.DenonClient") as client:
+            build_controller(Config(avr_poll_interval_seconds=.5))
+        self.assertEqual(client.call_args.kwargs["poll_interval_seconds"], .5)
+
     def config(self, **changes):
         values = dict(
             avr_input="PLEX",

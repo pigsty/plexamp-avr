@@ -32,6 +32,7 @@ class ApiTests(unittest.TestCase):
             f"avr_port={cls.avr.server_address[1]}\n"
             "off_timer_seconds=3600\n"
             "request_timeout_seconds=2\n"
+            "avr_poll_interval_seconds=0.2\n"
             f"web_host={HOST}\n"
             f"web_port={cls.port}\n"
             "avr_inputs=CD, tuner, GAME\n"
@@ -147,6 +148,29 @@ class ApiTests(unittest.TestCase):
         status, body = self.request("GET", "/api/inputs")
         self.assertEqual(status, 200)
         self.assertEqual(body["inputs"][:3], ["CD", "TUNER", "GAME"])
+
+    def test_polling_recovers_missed_events_and_filters_off_zone_details(self):
+        with self.avr.lock:
+            previous = {zone: dict(state) for zone, state in self.avr.zones.items()}
+            self.avr.zones["Z1"].update(power="ON", input="TUNER", volume=17)
+            self.avr.zones["Z2"].update(power="OFF", input="AUX1", volume=34)
+            self.avr.zones["Z3"].update(power="ON", input="DVD", volume=19)
+        try:
+            self.wait_for_zone("z1", power="on", input="TUNER", volume=17)
+            self.wait_for_zone("z2", power="off", input=None)
+            self.wait_for_zone("z3", power="on", input="DVD", volume=19)
+            _, snapshot = self.request("GET", "/api/status")
+            self.assertNotIn("AUX1", snapshot["saved_volumes"]["z2"])
+            self.assertTrue(self.avr.commands.empty(), "polling must not restore externally changed inputs")
+            self.assertEqual(self.avr.connections, 1)
+        finally:
+            with self.avr.lock:
+                self.avr.zones = previous
+            for zone, state in previous.items():
+                self.wait_for_zone(
+                    zone.lower(), power=state["power"].lower(),
+                    input=state["input"], volume=state["volume"],
+                )
 
     def test_zone_commands(self):
         for zone, prefix, volume_prefix, mute_prefix, volume, volume_arg in (
