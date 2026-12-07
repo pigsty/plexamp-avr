@@ -800,6 +800,19 @@ class SchedulerTests(unittest.TestCase):
         self.assertIsNone(zones["z3"]["volume"])
         self.assertEqual(self.client._volumes["z2"], {"CD": 20, "TV": 31})
 
+    def test_completed_bundle_does_not_reapply_cached_volume_to_later_input(self):
+        self.client._handle_line("Z2ON")
+        self.client._handle_line("Z2CD")
+        self.client._handle_line("Z220")
+        self.server.replies["Z2?"] = b""
+        baseline = self.server.commands.count("Z2?")
+        self.tick()
+        self.assertTrue(self.server.wait(lambda: self.server.commands.count("Z2?") > baseline))
+        self.server.send(b"Z2ON\rZ2CD\rZ220\rZ2TV\r")
+        self.assertTrue(self.wait(lambda: not self.client._refreshing))
+        self.assertEqual(self.client._zones["z2"].input, "TV")
+        self.assertEqual(self.client._volumes["z2"], {"CD": 20})
+
     def test_periodic_polling_runs_despite_continuous_events(self):
         self.server.replies["SI?"] = b"SICD\r"
         baseline = self.server.commands.count("ZM?")
@@ -1073,6 +1086,25 @@ class SchedulerTests(unittest.TestCase):
             self.client._next_poll = time.monotonic()
         with patch("plexamp_avr.denon._backoff", return_value=.005), self.assertLogs(
                 "plexamp_avr.denon", level="WARNING"):
+            self.assertTrue(self.server.wait(lambda: len(self.server.connections) >= 2))
+
+    def test_health_deadline_disconnects_after_sustained_receive_inactivity(self):
+        self.server.replies["ZM?"] = b""
+        baseline = self.server.commands.count("ZM?")
+        with self.client._condition:
+            self.client.keepalive_seconds = .02
+            self.client._last_received = time.monotonic() - 1
+            self.client._next_poll = float("inf")
+            self.client._maintenance(time.monotonic())
+        self.assertTrue(self.server.wait(
+            lambda: self.server.commands.count("ZM?") > baseline))
+        with self.assertLogs("plexamp_avr.denon", level="WARNING"):
+            with self.client._condition:
+                request = self.client._active
+                self.assertIsNotNone(request)
+                self.assertEqual(request.attempts, 1)
+                request.deadline = time.monotonic() - 1
+                self.client._condition.notify_all()
             self.assertTrue(self.server.wait(lambda: len(self.server.connections) >= 2))
 
     def test_ambiguous_failure_is_not_replayed(self):

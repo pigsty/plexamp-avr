@@ -533,8 +533,7 @@ class DenonClient:
             self._health_pending = True
             def health_complete(request: _Request) -> None:
                 self._health_pending = False
-                if (not request.ok and request.attempts >= request.max_attempts
-                        and self._socket is not None and not self._stop.is_set()
+                if (not request.ok and self._socket is not None and not self._stop.is_set()
                         and request.generation == self._generation
                         and time.monotonic() - self._last_received >= self.keepalive_seconds):
                     LOGGER.warning("AVR stopped responding to health queries")
@@ -705,7 +704,8 @@ class DenonClient:
             active = self._active
             staged = False
             changed = False
-            if active is not None and self._line_seq > active.start_seq and self._matches(active, line):
+            if (active is not None and not (active.bundle and active.response_ready)
+                    and self._line_seq > active.start_seq and self._matches(active, line)):
                 key = update["event"] if update is not None else "reply"
                 active.replies[key] = line
                 if active.bundle:
