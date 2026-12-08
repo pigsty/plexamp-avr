@@ -34,6 +34,10 @@ class DockerTests(unittest.TestCase):
         container = run_container(config, data_dir)
         self.addCleanup(docker, "rm", "--force", container, check=False)
         try:
+            self.assertEqual(
+                docker("exec", container, "python", "-c", "import os; print(os.getuid())").stdout.strip(),
+                "10001",
+            )
             for expected in ("ZMON", "SIMEDIA PLAYER", "MV45"):
                 self.assertEqual(avr.commands.get(timeout=20), expected)
             plexamp.stopped.set()
@@ -46,6 +50,14 @@ class DockerTests(unittest.TestCase):
         except Exception:
             print_logs(container)
             raise
+
+    def test_runtime_user_can_be_overridden(self):
+        image = "plexamp-avr:e2e"
+        result = docker(
+            "run", "--rm", "--user", "1234:2345", image,
+            "python", "-c", "import os; print(f'{os.getuid()}:{os.getgid()}')",
+        )
+        self.assertEqual(result.stdout.strip(), "1234:2345")
 
 
 if __name__ == "__main__":

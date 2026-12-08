@@ -307,6 +307,7 @@ def run_container(config_path, data_dir=None):
     container = f"plexamp-avr-e2e-{uuid.uuid4().hex}"
     mounts = ["--mount", f"type=bind,src={config_path},dst=/etc/plexamp-avr.conf,readonly"]
     if data_dir is not None:
+        os.chmod(data_dir, 0o777)
         mounts += ["--mount", f"type=bind,src={data_dir},dst=/data"]
     docker(
         "run", "--detach", "--name", container, "--network", "host", *mounts,
