@@ -54,6 +54,17 @@ docker run -d \
   plexamp-avr
 ```
 
+The container runs as UID/GID `10001:10001` by default. Prepare a bind-mounted
+data directory so this user can write to it:
+
+```sh
+mkdir -p ./data
+sudo chown -R 10001:10001 ./data
+```
+
+To run as your host account instead, pass `--user "$(id -u):$(id -g)"` to
+`docker run` and make sure the mounted data directory is writable by that UID.
+
 The installer uses only Python's standard library. Configure `plexamp_host`, `plexamp_port`, `avr_host`, `avr_input`, and `off_timer_seconds`. The Plexamp defaults are `localhost:32500`.
 
 The last volume reported by the AVR is remembered separately for each zone and
