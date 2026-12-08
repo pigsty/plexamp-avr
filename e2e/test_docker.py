@@ -1,4 +1,5 @@
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -52,7 +53,7 @@ class DockerTests(unittest.TestCase):
             raise
 
     def test_runtime_user_can_be_overridden(self):
-        image = "plexamp-avr:e2e"
+        image = os.environ.get("PLEXAMP_AVR_TEST_IMAGE", "plexamp-avr:e2e")
         result = docker(
             "run", "--rm", "--user", "1234:2345", image,
             "python", "-c", "import os; print(f'{os.getuid()}:{os.getgid()}')",

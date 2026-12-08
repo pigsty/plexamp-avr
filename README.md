@@ -59,7 +59,7 @@ data directory so this user can write to it:
 
 ```sh
 mkdir -p ./data
-sudo chown 10001:10001 ./data
+sudo chown -R 10001:10001 ./data
 ```
 
 To run as your host account instead, pass `--user "$(id -u):$(id -g)"` to
