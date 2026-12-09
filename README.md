@@ -54,12 +54,12 @@ docker run -d \
   plexamp-avr
 ```
 
-The container runs as UID/GID `10001:10001` by default. Prepare a bind-mounted
+The container runs as UID/GID `1000:1000` by default. Prepare a bind-mounted
 data directory so this user can write to it:
 
 ```sh
 mkdir -p ./data
-sudo chown -R 10001:10001 ./data
+sudo chown -R 1000:1000 ./data
 ```
 
 To run as your host account instead, pass `--user "$(id -u):$(id -g)"` to
@@ -200,10 +200,14 @@ or web UI, even if the AVR does not echo the command, and for independent state
 changes reported by the AVR (e.g. `Z1 power off`, `Z2 input CD`). A matching AVR
 echo of an API command is not sent twice. The state learned when first
 connecting to the AVR does not trigger webhooks.
-Calls are made in the background using `request_timeout_seconds`. Calls to the
-same hostname and effective port run in order; different hostname/port groups
-can run concurrently. Hostnames are case-insensitive, and omitted ports use 80
-for HTTP and 443 for HTTPS. The shared backlog holds up to 100 waiting calls.
+Calls are made in the background using `request_timeout_seconds`. Up to four
+calls to the same hostname and effective port can run concurrently, while calls
+for an individual webhook remain ordered; distinct hooks on the same host may
+overlap. Hostnames are case-insensitive, and omitted ports use 80 for HTTP and
+443 for HTTPS. A newer event replaces a pending call for the same webhook, and
+queued calls older than 30 seconds are dropped, so not every event is guaranteed
+to be delivered. The shared backlog holds up to 100 waiting calls, with a limit
+of 20 per host.
 Each call is logged at info level with its response code, for example:
 
 ```

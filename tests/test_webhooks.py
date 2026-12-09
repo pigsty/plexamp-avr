@@ -12,7 +12,7 @@ from urllib.request import Request, urlopen
 
 from plexamp_avr.denon import DenonClient
 from plexamp_avr.web import WebServer
-from plexamp_avr.webhooks import QUEUE_LIMIT, RESULT_LIMIT, TagStore, WebhookDispatcher, WebhookStore, validate_webhook, zone_events
+from plexamp_avr.webhooks import HOST_CONCURRENCY, HOST_QUEUE_LIMIT, QUEUE_LIMIT, RESULT_LIMIT, STALE_SECONDS, TagStore, WebhookDispatcher, WebhookStore, validate_webhook, zone_events
 
 
 def hook(**overrides):
@@ -264,11 +264,11 @@ class DispatcherTests(unittest.TestCase):
             self.dispatcher.handle_snapshot({"zones": zones(z1={"power": "off"}, z2={"input": "CD"}, z3={"muted": True})})
             received = [self.receiver.server.requests.get(timeout=5) for _ in range(4)]
             self.dispatcher.stop()
-        self.assertEqual(received, [
-            ("POST", "/z1off", "application/json", b'{"a": 1}'),
-            ("PUT", "/z2cd", "text/plain; charset=utf-8", b"text"),
-            ("GET", "/z2any", None, b""),
+        self.assertEqual(sorted(received, key=lambda request: request[1]), [
             ("POST", "/missing", None, b""),
+            ("POST", "/z1off", "application/json", b'{"a": 1}'),
+            ("GET", "/z2any", None, b""),
+            ("PUT", "/z2cd", "text/plain; charset=utf-8", b"text"),
         ])
         self.assertTrue(self.receiver.server.requests.empty())
         output = "\n".join(logs.output)
@@ -308,10 +308,75 @@ class DispatcherTests(unittest.TestCase):
 
     def test_manual_call_reports_a_full_queue(self):
         dispatcher = WebhookDispatcher(self.store)
-        webhook = self.store.create(hook())
-        for _ in range(QUEUE_LIMIT):
+        for number in range(QUEUE_LIMIT // HOST_QUEUE_LIMIT):
+            webhook = hook(url=f"http://host{number}.example/x")
+            for _ in range(HOST_QUEUE_LIMIT):
+                self.assertTrue(dispatcher.trigger_manual(webhook))
+        self.assertFalse(dispatcher.trigger_manual(hook(url="http://other.example/x")))
+
+    def test_one_slow_host_cannot_fill_the_queue_for_others(self):
+        dispatcher = WebhookDispatcher(self.store)
+        webhook = hook(url="http://down.example/x")
+        for _ in range(HOST_QUEUE_LIMIT):
             self.assertTrue(dispatcher.trigger_manual(webhook))
         self.assertFalse(dispatcher.trigger_manual(webhook))
+        self.assertTrue(dispatcher.trigger_manual(hook(url="http://healthy.example/x")))
+
+    def test_same_host_runs_concurrently_but_each_hook_stays_ordered(self):
+        dispatcher = WebhookDispatcher(self.store)
+        names = [f"hook-{number}" for number in range(HOST_CONCURRENCY + 1)]
+        started = {name: threading.Event() for name in names}
+        release = {name: threading.Event() for name in names}
+        running, lock = [], threading.Lock()
+        peak = []
+
+        def call(webhook, event):
+            name = webhook["name"]
+            with lock:
+                running.append(name)
+                peak.append(len(running))
+            started[name].set()
+            self.assertTrue(release[name].wait(5))
+            with lock:
+                running.remove(name)
+            return 200
+
+        dispatcher.call = call
+        dispatcher.start()
+        self.addCleanup(dispatcher.stop)
+        for event in release.values():
+            self.addCleanup(event.set)
+        for name in names:
+            dispatcher.trigger_manual({**hook(name=name, url="http://example.com/x"), "id": name})
+        for name in names[:HOST_CONCURRENCY]:
+            self.assertTrue(started[name].wait(2), f"{name} did not start")
+        self.assertFalse(started[names[-1]].wait(0.1))
+        with lock:
+            self.assertEqual(sorted(running), sorted(names[:HOST_CONCURRENCY]))
+        self.assertLessEqual(max(peak), HOST_CONCURRENCY)
+        release[names[0]].set()
+        self.assertTrue(started[names[-1]].wait(2), "queued hook did not start after a slot opened")
+
+    def test_newer_event_replaces_pending_call_for_same_hook(self):
+        dispatcher = WebhookDispatcher(self.store)
+        webhook = self.store.create(hook(event="input", value=""))
+        dispatcher.trigger("z1", "input", "CD")
+        dispatcher.trigger("z1", "input", "NET")
+        queued = [item for group in dispatcher._queues.values() for item in group]
+        self.assertEqual([item[1] for item in queued], ["Z1 input NET"])
+        self.assertEqual(dispatcher._queued, 1)
+
+    def test_stale_calls_are_dropped_and_complete_their_result(self):
+        dispatcher = WebhookDispatcher(self.store)
+        dispatcher.call = Mock(return_value=200)
+        self.assertTrue(dispatcher.trigger_manual(hook(), "a" * 32))
+        with patch("plexamp_avr.webhooks.time.monotonic", return_value=time.monotonic() + STALE_SECONDS + 1):
+            with self.assertLogs("plexamp_avr.webhooks", level="WARNING"):
+                with dispatcher._condition:
+                    self.assertIsNone(dispatcher._take())
+        dispatcher.call.assert_not_called()
+        self.assertEqual(dispatcher.result("a" * 32)["status"], None)
+        self.assertEqual(dispatcher._queued, 0)
 
     def test_destinations_run_concurrently_but_preserve_order(self):
         dispatcher = WebhookDispatcher(self.store)
@@ -331,9 +396,9 @@ class DispatcherTests(unittest.TestCase):
         dispatcher.start()
         self.addCleanup(dispatcher.stop)
         self.addCleanup(release.set)
-        dispatcher.trigger_manual(hook(name="first", url="http://EXAMPLE.com/a"))
+        dispatcher.trigger_manual({**hook(name="first", url="http://EXAMPLE.com/a"), "id": "1"})
         self.assertTrue(first_started.wait(2))
-        dispatcher.trigger_manual(hook(name="second", url="http://example.com:80/b"))
+        dispatcher.trigger_manual({**hook(name="second", url="http://example.com:80/b"), "id": "1"})
         dispatcher.trigger_manual(hook(name="other", url="http://example.com:81/c"))
         self.assertTrue(other_started.wait(2))
         self.assertNotIn("second", calls)
@@ -418,8 +483,8 @@ class DispatcherTests(unittest.TestCase):
             avr._handle_line(line)
         avr._handle_line("SIGAME")
         self.dispatcher.stop()
-        self.assertEqual([entry["event"] for entry in reversed(self.dispatcher.history())],
-                         ["Z1 power on", "Z1 input GAME"])
+        self.assertEqual(sorted(entry["event"] for entry in self.dispatcher.history()),
+                         ["Z1 input GAME", "Z1 power on"])
 
     def test_history_records_recent_calls_newest_first(self):
         url = f"http://user:secret@127.0.0.1:{self.receiver.server.server_port}/ok"
@@ -744,6 +809,7 @@ class TagTests(unittest.TestCase):
             for input_name in ("CD", "NET", "TV"):
                 dispatcher.trigger("z1", "input", input_name)
             queued = [item for group in dispatcher._queues.values() for item in group]
-            self.assertEqual([item[0]["value"] for item in queued], ["tag:music"] * 2)
+            # The second tagged input supersedes the first pending call of the same hook.
+            self.assertEqual([(item[0]["value"], item[1]) for item in queued], [("tag:music", "Z1 input NET")])
             with self.assertRaises(ValueError):
                 validate_webhook({**hook_data, "value": "tag:bad tag"})

@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import unquote_to_bytes, urlsplit, urlunsplit
-from urllib.request import Request, urlopen
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 from .denon import ZONES, normalize_input, normalize_zone
 
@@ -39,11 +39,24 @@ _TAG_PATTERN = re.compile(r"[a-z0-9][a-z0-9_-]*")
 COMMAND_EVENT_DEDUPE_SECONDS = 2.0
 HISTORY_SIZE = 25
 QUEUE_LIMIT = 100
+HOST_QUEUE_LIMIT = 20
+HOST_CONCURRENCY = 4
+STALE_SECONDS = 30.0
 WORKER_COUNT = 8
 RESULT_LIMIT = 256
 RESULT_RETENTION_SECONDS = 300
 _ID_PATTERN = re.compile(r"[0-9a-f]{1,64}")
 _HEADER_NAME = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
+
+
+class _NoRedirect(HTTPRedirectHandler):
+    """Report 3xx responses as-is so a hook never reaches a host other than the one configured."""
+
+    def redirect_request(self, *args: Any, **kwargs: Any) -> None:
+        return None
+
+
+_OPENER = build_opener(ProxyHandler({}), _NoRedirect)
 
 
 def _on_off(value: Any) -> str:
@@ -253,8 +266,8 @@ class TagStore:
             return {name: list(tags) for name, tags in self._tags.items()}
 
     def tags_for(self, input_name: str) -> list[str]:
-        with self._lock:
-            return list(self._tags.get(input_name, []))
+        # _tags is replaced, never mutated, so readers don't wait for disk writes.
+        return list(self._tags.get(input_name, []))
 
     def replace(self, data: Any) -> dict[str, list[str]]:
         tags = validate_tags(data)
@@ -301,8 +314,9 @@ class WebhookStore:
         _write_json(self.path, {"webhooks": webhooks})
 
     def list(self) -> list[dict[str, Any]]:
-        with self._lock:
-            return [dict(webhook) for webhook in self._webhooks]
+        # _webhooks is replaced, never mutated, so event matching on the AVR
+        # thread never waits for a save in progress.
+        return [dict(webhook) for webhook in self._webhooks]
 
     def get(self, webhook_id: str) -> dict[str, Any] | None:
         with self._lock:
@@ -402,7 +416,7 @@ class WebhookDispatcher:
         self._state_lock = threading.Lock()
         self._condition = threading.Condition()
         self._queues: dict[tuple[str, int], deque] = {}
-        self._ready: deque[tuple[str, int]] = deque()
+        self._active: dict[tuple[str, int], list[Any]] = {}
         self._queued = 0
         self._workers: list[threading.Thread] = []
         self._stopping = False
@@ -463,23 +477,63 @@ class WebhookDispatcher:
             result = self._results.get(request_id)
             return dict(result) if result is not None else None
 
-    def _enqueue(self, webhook: dict[str, Any], event: str, request_id: str | None = None) -> bool:
+    def _enqueue(
+        self, webhook: dict[str, Any], event: str, request_id: str | None = None,
+        coalesce: tuple[str, str, str] | None = None,
+    ) -> bool:
         parts = urlsplit(webhook["url"])
         key = (parts.hostname, parts.port if parts.port is not None else (443 if parts.scheme == "https" else 80))
         with self._condition:
             self._expire_results()
+            queue = self._queues.get(key)
+            if coalesce is not None and queue:
+                # A newer event supersedes a still-pending call of the same hook.
+                stale = [item for item in queue if item[3] == coalesce]
+                for item in stale:
+                    queue.remove(item)
+                self._queued -= len(stale)
             if (self._stopping or self._queued >= QUEUE_LIMIT or
+                (queue is not None and len(queue) >= HOST_QUEUE_LIMIT) or
                 (request_id is not None and (request_id in self._results or len(self._results) >= RESULT_LIMIT))):
                 return False
             if request_id is not None:
                 self._results[request_id] = {"state": "pending"}
-            if key not in self._queues:
-                self._queues[key] = deque()
-                self._ready.append(key)
-            self._queues[key].append((webhook, event, request_id))
+            self._queues.setdefault(key, deque()).append(
+                (webhook, event, request_id, coalesce, time.monotonic())
+            )
             self._queued += 1
             self._condition.notify()
             return True
+
+    def _take(self) -> tuple[Any, ...] | None:
+        """Pick the next runnable call; the caller must hold the condition.
+
+        Calls to one host run up to HOST_CONCURRENCY at a time, but never two
+        for the same webhook, so a hook's own calls stay in order.
+        """
+        now = time.monotonic()
+        for key in list(self._queues):
+            queue = self._queues[key]
+            while queue and now - queue[0][4] > STALE_SECONDS:
+                webhook, _event, request_id, _coalesce, _queued_at = queue.popleft()
+                self._queued -= 1
+                LOGGER.warning("Dropping stale webhook call %r", webhook.get("name") or webhook.get("id"))
+                if request_id is not None:
+                    self._results[request_id] = {"state": "completed", "status": None, "completed_at": time.time()}
+            active = self._active.get(key, [])
+            if len(active) < HOST_CONCURRENCY:
+                for item in queue:
+                    webhook_id = item[0].get("id")
+                    if webhook_id is None or webhook_id not in active:
+                        queue.remove(item)
+                        self._queued -= 1
+                        self._active.setdefault(key, []).append(webhook_id)
+                        # Rotate so a busy host doesn't always go first.
+                        self._queues[key] = self._queues.pop(key)
+                        return key, item
+            if not queue and key not in self._active:
+                del self._queues[key]
+        return None
 
     def handle_snapshot(self, snapshot: dict[str, Any]) -> None:
         zones = snapshot.get("zones", {})
@@ -516,16 +570,19 @@ class WebhookDispatcher:
         self.trigger(zone, event, value)
 
     def trigger(self, zone: str, event: str, value: str) -> None:
+        value_tags: list[str] | None = None
         for webhook in self.store.list():
             if not webhook["enabled"] or webhook["zone"] != zone or webhook["event"] != event:
                 continue
             expected = webhook["value"]
             if expected.startswith(TAG_PREFIX):
-                if self.tags is None or expected[len(TAG_PREFIX):] not in self.tags.tags_for(value):
+                if value_tags is None:
+                    value_tags = self.tags.tags_for(value) if self.tags is not None else []
+                if expected[len(TAG_PREFIX):] not in value_tags:
                     continue
             elif expected and expected != value:
                 continue
-            if not self._enqueue(webhook, describe_event(zone, event, value)):
+            if not self._enqueue(webhook, describe_event(zone, event, value), coalesce=(webhook["id"], zone, event)):
                 LOGGER.warning("Webhook queue full; dropping webhook %r", webhook["name"] or webhook["id"])
 
     def trigger_manual(self, webhook: dict[str, Any], request_id: str | None = None) -> bool:
@@ -535,13 +592,11 @@ class WebhookDispatcher:
     def _run(self) -> None:
         while True:
             with self._condition:
-                while not self._ready:
-                    if self._stopping and not self._queues:
+                while (picked := self._take()) is None:
+                    if self._stopping and not self._queued:
                         return
                     self._condition.wait()
-                key = self._ready.popleft()
-                webhook, event, request_id = self._queues[key].popleft()
-                self._queued -= 1
+                key, (webhook, event, request_id, _coalesce, _queued_at) = picked
             try:
                 status = self.call(webhook, event)
             except Exception:
@@ -552,10 +607,12 @@ class WebhookDispatcher:
                     self._results[request_id] = {
                         "state": "completed", "status": status, "completed_at": time.time(),
                     }
-                if self._queues[key]:
-                    self._ready.append(key)
-                else:
-                    del self._queues[key]
+                active = self._active[key]
+                active.remove(webhook.get("id"))
+                if not active:
+                    del self._active[key]
+                    if not self._queues.get(key):
+                        self._queues.pop(key, None)
                 self._condition.notify_all()
 
     def call(self, webhook: dict[str, Any], event: str) -> int | None:
@@ -581,7 +638,7 @@ class WebhookDispatcher:
             for header_name, header_value in webhook.get("headers", {}).items():
                 request.add_header(header_name, header_value)
             request.data = data
-            with urlopen(request, timeout=self.timeout) as response:
+            with _OPENER.open(request, timeout=self.timeout) as response:
                 status = response.status
         except HTTPError as err:
             status = err.code
