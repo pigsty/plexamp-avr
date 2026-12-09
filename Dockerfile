@@ -10,13 +10,13 @@ COPY . /app
 RUN pip install --no-cache-dir .
 
 # Run the service without root privileges.
-RUN groupadd --gid 10001 plexamp \
-    && useradd --uid 10001 --gid plexamp --home-dir /app --no-create-home \
+RUN groupadd --gid 1000 plexamp \
+    && useradd --uid 1000 --gid plexamp --home-dir /app --no-create-home \
         --shell /usr/sbin/nologin plexamp \
     && mkdir -p /data \
     && chown plexamp:plexamp /data
 
-USER 10001:10001
+USER 1000:1000
 
 EXPOSE 8080
 

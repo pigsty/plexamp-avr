@@ -37,7 +37,7 @@ class DockerTests(unittest.TestCase):
         try:
             self.assertEqual(
                 docker("exec", container, "python", "-c", "import os; print(os.getuid())").stdout.strip(),
-                "10001",
+                "1000",
             )
             for expected in ("ZMON", "SIMEDIA PLAYER", "MV45"):
                 self.assertEqual(avr.commands.get(timeout=20), expected)

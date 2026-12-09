@@ -54,12 +54,12 @@ docker run -d \
   plexamp-avr
 ```
 
-The container runs as UID/GID `10001:10001` by default. Prepare a bind-mounted
+The container runs as UID/GID `1000:1000` by default. Prepare a bind-mounted
 data directory so this user can write to it:
 
 ```sh
 mkdir -p ./data
-sudo chown -R 10001:10001 ./data
+sudo chown -R 1000:1000 ./data
 ```
 
 To run as your host account instead, pass `--user "$(id -u):$(id -g)"` to
