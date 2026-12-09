@@ -130,7 +130,7 @@ function render() {
     const mode = button.dataset.mode.toUpperCase();
     const activeMode = (zone.sound_mode || "").toUpperCase();
     button.setAttribute("aria-pressed", String(activeMode === mode || (mode === "PURE" && activeMode.startsWith("PURE"))));
-    button.disabled = !avrConnected || state.zone !== "z1";
+    button.disabled = !avrConnected || state.zone !== "z1" || !on;
   }
 
   for (const id of ["power", "input", "volume", "volume-down", "volume-up", "mute"]) {
@@ -319,7 +319,7 @@ function selectNavigation() {
 
 const webhooks = { list: [], editing: null, pending: new Set(), favoritesDraft: null };
 const HOOK_RESULTS_KEY = "plexamp-avr-hook-results";
-const HOOK_RESULT_MS = 60000;
+const HOOK_RESULT_MS = 5000;
 let hookResults = {};
 try {
   const saved = JSON.parse(sessionStorage.getItem(HOOK_RESULTS_KEY) || "{}");
@@ -384,8 +384,7 @@ async function pollHookResult(id, requestId) {
     const name = webhookDisplayName(webhooks.list.find((hook) => hook.id === id) || { zone: "z1", event: "hook", value: "" });
     if (ok) {
       showFavoriteWebhookError("");
-      $("favorite-webhooks-status").textContent = `${name} sent successfully (${result.status}).`;
-      $("favorite-webhooks-status").hidden = false;
+      $("favorite-webhooks-status").hidden = true;
     } else {
       $("favorite-webhooks-status").hidden = true;
       showFavoriteWebhookError(`${name} failed${result.status === null ? "" : ` (${result.status})`}.`);
@@ -609,8 +608,6 @@ async function triggerWebhook(hook) {
   renderFavoriteWebhooks();
   try {
     await webhookRequest("POST", `api/webhooks/${encodeURIComponent(hook.id)}/trigger`, { requestId });
-    $("favorite-webhooks-status").textContent = `${webhookDisplayName(hook)} queued.`;
-    $("favorite-webhooks-status").hidden = false;
     pollHookResult(hook.id, requestId);
   } catch (error) {
     if (!error.status) {
