@@ -27,6 +27,7 @@ VOLUME_RESTORE_RETRY_SECONDS = 1.0
 INPUT_STATUS_TIMEOUT_SECONDS = 5.0
 QUEUE_LIMIT = 100
 QUERY_ATTEMPTS = 3
+POLL_TIMEOUT_SECONDS = 0.5
 BACKOFF_CAP_SECONDS = 30.0
 # Number of recent AVR status updates and commands kept for the debug view.
 HISTORY_SIZE = 25
@@ -67,6 +68,7 @@ class _Request:
     interval: float = 0.0
     attempts: int = 0
     max_attempts: int = 1
+    timeout: float = 0.0
     sent_at: float = 0.0
     start_seq: int = 0
     query: bool = False
@@ -419,7 +421,7 @@ class DenonClient:
             request.interval = delay
             request.due = now + delay
             if not request.deadline:
-                budget = self.timeout * request.max_attempts + sum(
+                budget = (request.timeout or self.timeout) * request.max_attempts + sum(
                     min(BACKOFF_CAP_SECONDS, 0.25 * 2 ** attempt)
                     for attempt in range(request.max_attempts - 1)
                 )
@@ -431,6 +433,12 @@ class DenonClient:
                 return request
             if request.priority == 0:
                 self._foreground_epoch += 1
+                active = self._active
+                if active is not None and active.priority >= 2:
+                    # Background polls must not delay user commands; late replies are ignored.
+                    self._active = None
+                    active.cancel()
+                    self._complete(active, False)
             self._queue.append(request)
             self._condition.notify_all()
         self._ensure_writer()
@@ -460,7 +468,8 @@ class DenonClient:
 
     def _query_request(self, command: str, *, priority: int = 0, bundle: bool = False,
                        callback: Callable[[_Request], None] | None = None,
-                       guard: Callable[[], bool] | None = None) -> _Request:
+                       guard: Callable[[], bool] | None = None, attempts: int = QUERY_ATTEMPTS,
+                       timeout: float = 0.0) -> _Request:
         if "\r" in command or "\n" in command:
             raise ValueError("command must not contain line breaks")
         command.encode("ascii")
@@ -474,7 +483,7 @@ class DenonClient:
                         return existing
             return self._enqueue(_Request(
                 command=command, query=True, bundle=bundle, priority=priority,
-                max_attempts=QUERY_ATTEMPTS, callback=callback, guard=guard,
+                max_attempts=attempts, timeout=timeout, callback=callback, guard=guard,
             ))
 
     def _begin_refresh(self, startup: bool = False) -> None:
@@ -511,6 +520,7 @@ class DenonClient:
                 self._query_request(
                     command, priority=2, bundle=command in {"Z2?", "Z3?"},
                     callback=advance, guard=valid,
+                    attempts=1, timeout=min(self.timeout, POLL_TIMEOUT_SECONDS),
                 )
                 return
             self._refreshing = False
@@ -533,7 +543,7 @@ class DenonClient:
             self._health_pending = True
             def health_complete(request: _Request) -> None:
                 self._health_pending = False
-                if (not request.ok and self._socket is not None and not self._stop.is_set()
+                if (not request.ok and not request.cancelled and self._socket is not None and not self._stop.is_set()
                         and request.generation == self._generation
                         and time.monotonic() - self._last_received >= self.keepalive_seconds):
                     LOGGER.warning("AVR stopped responding to health queries")
@@ -553,11 +563,15 @@ class DenonClient:
                 if active is not None:
                     if not self._valid(active, check_guard=False) or now >= active.deadline:
                         self._active = None
+                        if self._valid(active, check_guard=False) and not active.response_ready:
+                            LOGGER.warning("AVR query %r failed after %d attempts: no reply",
+                                           active.command, active.attempts)
+                            self._record_command(active.command, False, "no reply")
                         self._complete(active, False)
                     elif active.response_ready:
                         self._active = None
                         self._complete(active, True)
-                    elif now >= active.sent_at + self.timeout:
+                    elif now >= active.sent_at + (active.timeout or self.timeout):
                         self._active = None
                         if active.attempts < active.max_attempts and len(self._queue) < QUEUE_LIMIT:
                             active.due = now + _backoff(0.25, active.attempts)

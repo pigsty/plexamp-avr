@@ -1025,18 +1025,25 @@ class SchedulerTests(unittest.TestCase):
             self.assertEqual(_backoff(2, 1000), 24)
         jitter.assert_called_once_with(24, 30)
 
-    def test_new_foreground_work_cancels_background_query_retry(self):
+    def test_foreground_command_preempts_unanswered_poll(self):
         self.server.replies["ZM?"] = b""
         baseline = len(self.server.commands)
-        with patch("plexamp_avr.denon._backoff", return_value=.2):
-            self.tick()
-            self.assertTrue(self.wait(lambda: any(
-                request.command == "ZM?" and request.attempts == 1
-                for request in self.client._queue)))
-            self.assertTrue(self.client.send("MUON"))
-            self.assertTrue(self.wait(lambda: not self.client._refreshing))
+        self.tick()
+        self.assertTrue(self.server.wait(lambda: "ZM?" in self.server.commands[baseline:]))
+        started = time.monotonic()
+        self.assertTrue(self.client.send("MUON"))
+        self.assertLess(time.monotonic() - started, self.client.timeout / 2)
         self.assertTrue(self.server.wait(lambda: "MUON" in self.server.commands[baseline:]))
+        self.assertTrue(self.wait(lambda: not self.client._refreshing))
         self.assertEqual(self.server.commands[baseline:], ["ZM?", "MUON"])
+
+    def test_poll_queries_use_short_single_attempt(self):
+        self.server.replies["ZM?"] = b""
+        baseline = len(self.server.commands)
+        with self.assertLogs("plexamp_avr.denon", level="WARNING"):
+            self.tick()
+            self.assertTrue(self.wait(lambda: not self.client._refreshing, timeout=3))
+        self.assertEqual(self.server.commands[baseline:].count("ZM?"), 1)
 
     def test_invalid_queries_cannot_inject_commands(self):
         with self.assertRaises(ValueError):
