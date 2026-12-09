@@ -137,7 +137,11 @@ The countdown reserves space for its digits so updates do not shift the text.
 The **Recent activity** card has tabs for the last 25 relevant AVR updates
 (power, input, volume and mute), AVR commands, and webhook calls with their
 results. Entries are newest first, refresh every two seconds while Debug is
-open, and are kept in memory until the service restarts.
+open, and are kept in memory until displaced by newer entries or the service
+restarts; there is no time-based expiry. The activity filter shows all entries,
+successful activity (Info), or failed commands and webhook calls (Errors).
+This is not the application log; application log retention depends on the
+deployment's logging configuration.
 Power-off clears the published input state so the next power-on does not
 trigger input webhooks based on a stale input. Saved volume restoration is
 logged at INFO level, with echo, timing and cancellation details at DEBUG level.
@@ -152,7 +156,11 @@ whenever the zone switches to any input carrying that tag.
 Mark a webhook as **Favorite** when adding or editing it to show a button in the
 **Favorite webhooks** card on every zone page. Tap a button to queue
 a manual call; it does not send an AVR command or require the AVR to be connected.
-The UI confirms when the call is queued; its HTTP result is recorded in the server logs.
+The UI confirms when the call is queued, then outlines the button green for a
+successful HTTP result or red for a failed result for one minute. Feedback is
+specific to the initiating browser tab and survives a reload in that tab.
+If delivery cannot be determined, the UI reports that rather than claiming
+success. The HTTP result is also recorded in the server logs.
 Set an optional **Display name** for a favorite button; otherwise it uses the
 webhook name, or the zone, event and value when no name is set.
 Tap **Edit** on the Favorites card to drag hooks into order (or use **Move up/down**),
@@ -192,7 +200,10 @@ or web UI, even if the AVR does not echo the command, and for independent state
 changes reported by the AVR (e.g. `Z1 power off`, `Z2 input CD`). A matching AVR
 echo of an API command is not sent twice. The state learned when first
 connecting to the AVR does not trigger webhooks.
-Calls are made in the background, one at a time, using `request_timeout_seconds`.
+Calls are made in the background using `request_timeout_seconds`. Calls to the
+same hostname and effective port run in order; different hostname/port groups
+can run concurrently. Hostnames are case-insensitive, and omitted ports use 80
+for HTTP and 443 for HTTPS. The shared backlog holds up to 100 waiting calls.
 Each call is logged at info level with its response code, for example:
 
 ```
@@ -225,7 +236,17 @@ JSON with `Content-Type: application/json`.
 | `PUT` | `/api/webhooks/{id}` | Replace a webhook |
 | `DELETE` | `/api/webhooks/{id}` | Delete a webhook |
 | `POST` | `/api/webhooks/{id}/trigger` | Queue a manual call with `{}` as the JSON body (`202`); works regardless of enabled/favorite flags |
+| `GET` | `/api/webhook-results/{requestId}` | Retrieve a tracked manual call's pending or completed result |
 | `GET` | `/api/ws` | WebSocket status stream |
+
+To track a manual call, send `{"requestId": "<32 lowercase hex characters>"}`
+to its trigger endpoint. The 202 response echoes the ID; poll the result
+endpoint for `{"state": "pending", "server_time": ...}` or
+`{"state": "completed", "status": <HTTP status or null>, "completed_at": ...,
+"server_time": ...}`. Times are Unix seconds; null status means the request
+failed without an HTTP response. Completed results are retained in memory for
+five minutes, subject to service restart; unknown or expired IDs return 404.
+Tracking has a bounded capacity and rejected submissions return 503.
 
 Status shape (`volume` uses Denon's 0–98 scale, where 80 is 0 dB; fields are
 `null` until the AVR has reported them):

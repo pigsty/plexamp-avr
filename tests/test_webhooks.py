@@ -2,6 +2,7 @@ import json
 import queue
 import tempfile
 import threading
+import time
 import unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -11,7 +12,7 @@ from urllib.request import Request, urlopen
 
 from plexamp_avr.denon import DenonClient
 from plexamp_avr.web import WebServer
-from plexamp_avr.webhooks import TagStore, WebhookDispatcher, WebhookStore, validate_webhook, zone_events
+from plexamp_avr.webhooks import QUEUE_LIMIT, RESULT_LIMIT, TagStore, WebhookDispatcher, WebhookStore, validate_webhook, zone_events
 
 
 def hook(**overrides):
@@ -308,9 +309,74 @@ class DispatcherTests(unittest.TestCase):
     def test_manual_call_reports_a_full_queue(self):
         dispatcher = WebhookDispatcher(self.store)
         webhook = self.store.create(hook())
-        for _ in range(dispatcher._queue.maxsize):
+        for _ in range(QUEUE_LIMIT):
             self.assertTrue(dispatcher.trigger_manual(webhook))
         self.assertFalse(dispatcher.trigger_manual(webhook))
+
+    def test_destinations_run_concurrently_but_preserve_order(self):
+        dispatcher = WebhookDispatcher(self.store)
+        first_started, release, other_started = threading.Event(), threading.Event(), threading.Event()
+        calls = []
+
+        def call(webhook, event):
+            calls.append(webhook["name"])
+            if webhook["name"] == "first":
+                first_started.set()
+                self.assertTrue(release.wait(5))
+            if webhook["name"] == "other":
+                other_started.set()
+            return 200
+
+        dispatcher.call = call
+        dispatcher.start()
+        self.addCleanup(dispatcher.stop)
+        self.addCleanup(release.set)
+        dispatcher.trigger_manual(hook(name="first", url="http://EXAMPLE.com/a"))
+        self.assertTrue(first_started.wait(2))
+        dispatcher.trigger_manual(hook(name="second", url="http://example.com:80/b"))
+        dispatcher.trigger_manual(hook(name="other", url="http://example.com:81/c"))
+        self.assertTrue(other_started.wait(2))
+        self.assertNotIn("second", calls)
+        release.set()
+        dispatcher.stop()
+        self.assertLess(calls.index("first"), calls.index("second"))
+
+    def test_result_is_correlated_and_expires(self):
+        dispatcher = WebhookDispatcher(self.store)
+        self.assertTrue(dispatcher.trigger_manual(hook(), "a" * 32))
+        self.assertEqual(dispatcher.result("a" * 32), {"state": "pending"})
+        self.assertFalse(dispatcher.trigger_manual(hook(), "a" * 32))
+        dispatcher.call = Mock(return_value=503)
+        dispatcher.start()
+        dispatcher.stop()
+        result = dispatcher.result("a" * 32)
+        self.assertEqual((result["state"], result["status"]), ("completed", 503))
+        with patch("plexamp_avr.webhooks.time.time", return_value=result["completed_at"] + 300):
+            self.assertIsNone(dispatcher.result("a" * 32))
+
+    def test_https_default_port_and_result_capacity(self):
+        dispatcher = WebhookDispatcher(self.store)
+        first = hook(url="https://EXAMPLE.com/a")
+        second = hook(url="https://example.com:443/b")
+        self.assertTrue(dispatcher.trigger_manual(first))
+        self.assertTrue(dispatcher.trigger_manual(second))
+        self.assertEqual(len(dispatcher._queues), 1)
+        with dispatcher._condition:
+            dispatcher._results = {
+                f"{number:032x}": {"state": "pending"} for number in range(RESULT_LIMIT)
+            }
+        self.assertFalse(dispatcher.trigger_manual(first, "f" * 32))
+
+    def test_unexpected_worker_failure_completes_result_and_unblocks_group(self):
+        dispatcher = WebhookDispatcher(self.store)
+        dispatcher.call = Mock(side_effect=[RuntimeError("boom"), 200])
+        self.assertTrue(dispatcher.trigger_manual(hook(), "a" * 32))
+        self.assertTrue(dispatcher.trigger_manual(hook(), "b" * 32))
+        with self.assertLogs("plexamp_avr.webhooks", level="ERROR"):
+            dispatcher.start()
+            dispatcher.stop()
+        self.assertIsNone(dispatcher.result("a" * 32)["status"])
+        self.assertEqual(dispatcher.result("b" * 32)["status"], 200)
 
     def test_url_userinfo_becomes_basic_auth_and_is_redacted_from_logs(self):
         url = f"http://test-user:p%40ss@127.0.0.1:{self.receiver.server.server_port}/auth"
@@ -415,6 +481,8 @@ class ApiTests(unittest.TestCase):
             self.dispatcher.handle_command,
             webhook_trigger=self.dispatcher.trigger_manual,
             webhook_history=self.dispatcher.history,
+            webhook_trigger_result=self.dispatcher.trigger_manual,
+            webhook_result=self.dispatcher.result,
         )
         self.server.start()
         self.addCleanup(self.server.stop)
@@ -513,6 +581,28 @@ class ApiTests(unittest.TestCase):
                 self.assertEqual(receiver.server.requests.get(timeout=5)[1], "/manual")
         self.assertEqual(self.avr.commands, [])
         self.assertTrue(receiver.server.requests.empty())
+
+    def test_manual_trigger_result_reports_actual_http_status(self):
+        receiver = Receiver()
+        self.addCleanup(receiver.close)
+        webhook = self.store.create(hook(url=f"{receiver.url}/missing"))
+        request_id = "a" * 32
+        path = f"/api/webhooks/{webhook['id']}/trigger"
+        self.assertEqual(self.request("POST", path, {"requestId": request_id}),
+                         (202, {"triggered": webhook["id"], "requestId": request_id}))
+        deadline = time.monotonic() + 5
+        while True:
+            status, result = self.request("GET", f"/api/webhook-results/{request_id}")
+            self.assertEqual(status, 200)
+            if result["state"] == "completed":
+                break
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.01)
+        self.assertEqual(result["status"], 404)
+        self.assertLessEqual(result["completed_at"], result["server_time"])
+        self.assertEqual(self.request("GET", f"/api/webhook-results/{'b' * 32}")[0], 404)
+        self.assertEqual(self.request("POST", path, {"requestId": request_id})[0], 503)
+        self.assertEqual(self.request("POST", path, {"requestId": "invalid"})[0], 400)
 
     def test_manual_trigger_errors_do_not_dispatch(self):
         webhook = self.store.create(hook())
@@ -653,6 +743,7 @@ class TagTests(unittest.TestCase):
             dispatcher = WebhookDispatcher(store, tags=tags)
             for input_name in ("CD", "NET", "TV"):
                 dispatcher.trigger("z1", "input", input_name)
-            self.assertEqual([item[0]["value"] for item in list(dispatcher._queue.queue)], ["tag:music"] * 2)
+            queued = [item for group in dispatcher._queues.values() for item in group]
+            self.assertEqual([item[0]["value"] for item in queued], ["tag:music"] * 2)
             with self.assertRaises(ValueError):
                 validate_webhook({**hook_data, "value": "tag:bad tag"})
