@@ -1040,10 +1040,55 @@ class SchedulerTests(unittest.TestCase):
     def test_poll_queries_use_short_single_attempt(self):
         self.server.replies["ZM?"] = b""
         baseline = len(self.server.commands)
+        self.client.timeout = 2
+        started = time.monotonic()
         with self.assertLogs("plexamp_avr.denon", level="WARNING"):
             self.tick()
-            self.assertTrue(self.wait(lambda: not self.client._refreshing, timeout=3))
+            self.assertTrue(self.wait(lambda: not self.client._refreshing, timeout=1.5))
+        self.assertLess(time.monotonic() - started, self.client.timeout)
         self.assertEqual(self.server.commands[baseline:].count("ZM?"), 1)
+
+    def test_canceled_zone_bundle_replies_do_not_change_saved_volume_or_restore(self):
+        self.server.replies["ZM?"] = b"ZMON\r"
+        self.server.replies["Z2?"] = b""
+        self.client._zones["z2"].power = "on"
+        self.client._zones["z2"].input = "CD"
+        self.client._zones["z2"].volume = 20
+        self.client._volumes["z2"]["CD"] = 20
+        baseline = self.server.commands.count("Z2?")
+        self.tick()
+        self.assertTrue(self.server.wait(lambda: self.server.commands.count("Z2?") > baseline))
+        sequence = self.client._line_seq
+        self.server.send(b"Z2ON\r")
+        self.assertTrue(self.wait(lambda: self.client._line_seq > sequence))
+        command = self.client._enqueue(_Request(command="Z2TV"))
+        self.assertTrue(self.client._wait_request(command))
+        pending = self.client._restores["z2"]
+
+        sequence = self.client._line_seq
+        self.server.send(b"Z231\rZ2TV\r")
+        self.assertTrue(self.wait(lambda: self.client._line_seq >= sequence + 2))
+
+        self.assertEqual(self.client._volumes["z2"], {"CD": 20})
+        self.assertIs(self.client._restores["z2"], pending)
+        self.assertEqual(self.client._zones["z2"].input, "CD")
+
+    def test_canceled_input_query_reply_does_not_cancel_new_restore(self):
+        self.server.replies["ZM?"] = b"ZMON\r"
+        self.server.replies["SI?"] = b""
+        baseline = self.server.commands.count("SI?")
+        self.tick()
+        self.assertTrue(self.server.wait(lambda: self.server.commands.count("SI?") > baseline))
+        command = self.client._enqueue(_Request(command="SITV"))
+        self.assertTrue(self.client._wait_request(command))
+        pending = self.client._restores["z1"]
+
+        sequence = self.client._line_seq
+        self.server.send(b"SIGAME\r")
+        self.assertTrue(self.wait(lambda: self.client._line_seq > sequence))
+
+        self.assertIs(self.client._restores["z1"], pending)
+        self.assertEqual(pending.target, "TV")
 
     def test_invalid_queries_cannot_inject_commands(self):
         with self.assertRaises(ValueError):

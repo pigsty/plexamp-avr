@@ -245,6 +245,7 @@ class DenonClient:
         self._writer: threading.Thread | None = None
         self._queue: list[_Request] = []
         self._active: _Request | None = None
+        self._abandoned_queries: list[_Request] = []
         self._executing: _Request | None = None
         self._generation = 0
         self._last_received = time.monotonic()
@@ -402,6 +403,7 @@ class DenonClient:
 
     def _invalidate_requests(self) -> None:
         self._generation += 1
+        self._abandoned_queries.clear()
         requests, self._queue = self._queue, []
         if self._active is not None:
             requests.append(self._active)
@@ -435,7 +437,9 @@ class DenonClient:
                 self._foreground_epoch += 1
                 active = self._active
                 if active is not None and active.priority >= 2:
-                    # Background polls must not delay user commands; late replies are ignored.
+                    # Preserve the reply boundary after freeing the writer for user commands.
+                    if not active.response_ready:
+                        self._abandoned_queries.append(active)
                     self._active = None
                     active.cancel()
                     self._complete(active, False)
@@ -715,10 +719,23 @@ class DenonClient:
                 self._received_valid = True
             if update is not None:
                 self._update_history.append({"time": time.time(), "line": line, **update})
-            active = self._active
             staged = False
             changed = False
-            if (active is not None and not (active.bundle and active.response_ready)
+            for abandoned in self._abandoned_queries:
+                if (self._line_seq > abandoned.start_seq
+                        and self._matches(abandoned, line)):
+                    key = update["event"] if update is not None else "reply"
+                    abandoned.replies[key] = line
+                    power_line = abandoned.replies.get("power", "")
+                    if (not abandoned.bundle or power_line.endswith("OFF")
+                            or (power_line.endswith("ON")
+                                and "input" in abandoned.replies
+                                and "volume" in abandoned.replies)):
+                        self._abandoned_queries.remove(abandoned)
+                    staged = True
+                    break
+            active = self._active
+            if (not staged and active is not None and not (active.bundle and active.response_ready)
                     and self._line_seq > active.start_seq and self._matches(active, line)):
                 key = update["event"] if update is not None else "reply"
                 active.replies[key] = line
