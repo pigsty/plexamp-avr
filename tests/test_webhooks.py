@@ -324,32 +324,38 @@ class DispatcherTests(unittest.TestCase):
 
     def test_same_host_runs_concurrently_but_each_hook_stays_ordered(self):
         dispatcher = WebhookDispatcher(self.store)
-        release = threading.Event()
+        names = [f"hook-{number}" for number in range(HOST_CONCURRENCY + 1)]
+        started = {name: threading.Event() for name in names}
+        release = {name: threading.Event() for name in names}
         running, lock = [], threading.Lock()
         peak = []
 
         def call(webhook, event):
+            name = webhook["name"]
             with lock:
-                running.append(webhook["name"])
+                running.append(name)
                 peak.append(len(running))
-            self.assertTrue(release.wait(5))
+            started[name].set()
+            self.assertTrue(release[name].wait(5))
             with lock:
-                running.remove(webhook["name"])
+                running.remove(name)
             return 200
 
         dispatcher.call = call
         dispatcher.start()
         self.addCleanup(dispatcher.stop)
-        self.addCleanup(release.set)
-        for name in ("a", "b", "c"):
+        for event in release.values():
+            self.addCleanup(event.set)
+        for name in names:
             dispatcher.trigger_manual({**hook(name=name, url="http://example.com/x"), "id": name})
-        dispatcher.trigger_manual({**hook(name="a", url="http://example.com/x"), "id": "a"})
-        deadline = time.monotonic() + 2
-        while time.monotonic() < deadline and len(running) < 3:
-            time.sleep(0.01)
-        self.assertEqual(sorted(running), ["a", "b", "c"])
+        for name in names[:HOST_CONCURRENCY]:
+            self.assertTrue(started[name].wait(2), f"{name} did not start")
+        self.assertFalse(started[names[-1]].wait(0.1))
+        with lock:
+            self.assertEqual(sorted(running), sorted(names[:HOST_CONCURRENCY]))
         self.assertLessEqual(max(peak), HOST_CONCURRENCY)
-        release.set()
+        release[names[0]].set()
+        self.assertTrue(started[names[-1]].wait(2), "queued hook did not start after a slot opened")
 
     def test_newer_event_replaces_pending_call_for_same_hook(self):
         dispatcher = WebhookDispatcher(self.store)
