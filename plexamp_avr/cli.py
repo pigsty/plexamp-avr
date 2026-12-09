@@ -49,6 +49,8 @@ def main() -> None:
             webhook_trigger=dispatcher.trigger_manual,
             tags=tags,
             webhook_history=dispatcher.history,
+            webhook_trigger_result=dispatcher.trigger_manual,
+            webhook_result=dispatcher.result,
         ).start()
     controller.run()
 

@@ -176,7 +176,7 @@ function renderSavedVolumes() {
 
 const HISTORY_POLL_MS = 2000;
 const HISTORY_KEYS = { updates: "avr_updates", commands: "avr_commands", webhooks: "webhooks" };
-const activity = { tab: "updates", data: null, error: "", timer: null, loading: false };
+const activity = { tab: "updates", filter: "all", data: null, error: "", timer: null, loading: false };
 
 function formatTime(seconds) {
   return new Date(seconds * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
@@ -211,7 +211,12 @@ function renderActivity() {
   $("history-list").setAttribute("aria-labelledby", `history-tab-${activity.tab}`);
   $("history-error").textContent = activity.error;
   $("history-error").hidden = !activity.error;
-  const entries = (activity.data && activity.data[HISTORY_KEYS[activity.tab]]) || [];
+  const entries = ((activity.data && activity.data[HISTORY_KEYS[activity.tab]]) || [])
+    .filter((entry) => {
+      const { ok } = describeActivity(activity.tab, entry);
+      return activity.filter === "all" || (activity.filter === "info" ? ok : !ok);
+    });
+  $("history-empty").textContent = activity.filter === "all" ? "Nothing recorded yet." : "No matching activity.";
   $("history-empty").hidden = !activity.data || entries.length > 0;
   $("history-list").replaceChildren(...entries.map((entry) => {
     const { main, detail, ok } = describeActivity(activity.tab, entry);
@@ -313,6 +318,85 @@ function selectNavigation() {
 // Webhooks ------------------------------------------------------------------
 
 const webhooks = { list: [], editing: null, pending: new Set(), favoritesDraft: null };
+const HOOK_RESULTS_KEY = "plexamp-avr-hook-results";
+const HOOK_RESULT_MS = 60000;
+let hookResults = {};
+try {
+  const saved = JSON.parse(sessionStorage.getItem(HOOK_RESULTS_KEY) || "{}");
+  if (saved && typeof saved === "object" && !Array.isArray(saved)) hookResults = saved;
+} catch (error) {
+  console.warn("Could not load hook results", error);
+}
+
+function saveHookResults() {
+  try {
+    sessionStorage.setItem(HOOK_RESULTS_KEY, JSON.stringify(hookResults));
+  } catch (error) {
+    console.warn("Could not save hook results; feedback will reset on reload", error);
+  }
+}
+
+function expireHookResult(id, requestId) {
+  const result = hookResults[id];
+  if (!result || result.requestId !== requestId || result.state !== "completed") return;
+  const remaining = result.expiresAt - Date.now();
+  if (remaining > 0) {
+    setTimeout(() => expireHookResult(id, requestId), remaining);
+    return;
+  }
+  delete hookResults[id];
+  saveHookResults();
+  renderFavoriteWebhooks();
+}
+
+async function pollHookResult(id, requestId) {
+  const current = hookResults[id];
+  if (!current || current.requestId !== requestId || current.state !== "pending") return;
+  try {
+    const response = await fetch(`api/webhook-results/${requestId}`, { cache: "no-store" });
+    if (response.status === 404 && Date.now() - current.startedAt < 5000) {
+      setTimeout(() => pollHookResult(id, requestId), 1000);
+      return;
+    }
+    if (response.status === 404) {
+      delete hookResults[id];
+      webhooks.pending.delete(id);
+      saveHookResults();
+      showFavoriteWebhookError("Hook result unavailable or expired; delivery is unknown.");
+      renderFavoriteWebhooks();
+      return;
+    }
+    if (!response.ok) throw new Error(`Result request failed (${response.status})`);
+    const result = await response.json();
+    if (hookResults[id] !== current) return;
+    if (result.state === "pending") {
+      setTimeout(() => pollHookResult(id, requestId), 1000);
+      return;
+    }
+    if (result.state !== "completed" || !Number.isFinite(result.completed_at) || !Number.isFinite(result.server_time)) {
+      throw new Error("Invalid hook result");
+    }
+    const elapsed = Math.max(0, (result.server_time - result.completed_at) * 1000);
+    const ok = result.status !== null && result.status < 400;
+    hookResults[id] = { requestId, state: "completed", ok, expiresAt: Date.now() + HOOK_RESULT_MS - elapsed };
+    webhooks.pending.delete(id);
+    saveHookResults();
+    const name = webhookDisplayName(webhooks.list.find((hook) => hook.id === id) || { zone: "z1", event: "hook", value: "" });
+    if (ok) {
+      showFavoriteWebhookError("");
+      $("favorite-webhooks-status").textContent = `${name} sent successfully (${result.status}).`;
+      $("favorite-webhooks-status").hidden = false;
+    } else {
+      $("favorite-webhooks-status").hidden = true;
+      showFavoriteWebhookError(`${name} failed${result.status === null ? "" : ` (${result.status})`}.`);
+    }
+    renderFavoriteWebhooks();
+    expireHookResult(id, requestId);
+  } catch (error) {
+    showFavoriteWebhookError(`Could not check hook result: ${error.message === "Failed to fetch" ? "Network error" : error.message}. Retrying.`);
+    setTimeout(() => pollHookResult(id, requestId), 2000);
+  }
+}
 
 function favoriteWebhooks() {
   return webhooks.list.filter((hook) => hook.favorite)
@@ -332,7 +416,11 @@ async function webhookRequest(method, path, body) {
   }
   const response = await fetch(path, options);
   const data = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(data.error || `Request failed (${response.status})`);
+  if (!response.ok) {
+    const error = new Error(data.error || `Request failed (${response.status})`);
+    error.status = response.status;
+    throw error;
+  }
   return data;
 }
 
@@ -372,6 +460,11 @@ function renderFavoriteWebhooks() {
     button.classList.toggle("favorite-full-width", hook.favoriteWidth === 2);
     button.textContent = webhookDisplayName(hook);
     button.disabled = !state.socketOpen || webhooks.pending.has(hook.id);
+    const result = hookResults[hook.id];
+    if (result && result.state === "completed" && result.expiresAt > Date.now()) {
+      button.classList.add(result.ok ? "hook-success" : "hook-failure");
+      button.setAttribute("aria-label", `${webhookDisplayName(hook)}: last send ${result.ok ? "succeeded" : "failed"}`);
+    }
     button.addEventListener("click", () => triggerWebhook(hook));
     return button;
   }));
@@ -506,19 +599,31 @@ async function saveFavorites(event) {
 
 async function triggerWebhook(hook) {
   if (webhooks.pending.has(hook.id)) return;
+  const requestId = [...crypto.getRandomValues(new Uint8Array(16))]
+    .map((byte) => byte.toString(16).padStart(2, "0")).join("");
+  hookResults[hook.id] = { requestId, state: "pending", startedAt: Date.now() };
+  saveHookResults();
   webhooks.pending.add(hook.id);
   showFavoriteWebhookError("");
   $("favorite-webhooks-status").hidden = true;
   renderFavoriteWebhooks();
   try {
-    await webhookRequest("POST", `api/webhooks/${encodeURIComponent(hook.id)}/trigger`, {});
-    $("favorite-webhooks-status").textContent = `${webhookDisplayName(hook)} queued. See server logs for the result.`;
+    await webhookRequest("POST", `api/webhooks/${encodeURIComponent(hook.id)}/trigger`, { requestId });
+    $("favorite-webhooks-status").textContent = `${webhookDisplayName(hook)} queued.`;
     $("favorite-webhooks-status").hidden = false;
+    pollHookResult(hook.id, requestId);
   } catch (error) {
-    showFavoriteWebhookError(error.message === "Failed to fetch" ? "Network error" : error.message);
-  } finally {
-    webhooks.pending.delete(hook.id);
-    renderFavoriteWebhooks();
+    if (!error.status) {
+      showFavoriteWebhookError("Could not confirm submission; checking for the result.");
+      pollHookResult(hook.id, requestId);
+    } else {
+      hookResults[hook.id] = { requestId, state: "completed", ok: false, expiresAt: Date.now() + HOOK_RESULT_MS };
+      webhooks.pending.delete(hook.id);
+      saveHookResults();
+      showFavoriteWebhookError(error.message);
+      renderFavoriteWebhooks();
+      expireHookResult(hook.id, requestId);
+    }
   }
 }
 
@@ -813,6 +918,10 @@ $("history-tabs").addEventListener("click", (event) => {
   const tab = event.target.closest("[data-history]");
   if (tab) selectActivityTab(tab.dataset.history);
 });
+$("history-filter").addEventListener("change", (event) => {
+  activity.filter = event.target.value;
+  renderActivity();
+});
 $("history-tabs").addEventListener("keydown", (event) => {
   if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
   const tabs = [...document.querySelectorAll("#history-tabs [role=\"tab\"]")];
@@ -887,6 +996,17 @@ fetch("api/inputs")
 
 window.addEventListener("hashchange", selectPage);
 selectPage();
+for (const [id, result] of Object.entries(hookResults)) {
+  if (result.state === "pending" && /^[0-9a-f]{32}$/.test(result.requestId)) {
+    webhooks.pending.add(id);
+    pollHookResult(id, result.requestId);
+  } else if (result.state === "completed" && Number.isFinite(result.expiresAt)) {
+    expireHookResult(id, result.requestId);
+  } else {
+    delete hookResults[id];
+  }
+}
+saveHookResults();
 setInterval(renderPlayback, 250);
 connect();
 

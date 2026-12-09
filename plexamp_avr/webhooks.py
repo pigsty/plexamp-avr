@@ -4,7 +4,6 @@ from __future__ import annotations
 import json
 import logging
 import os
-import queue
 import re
 import tempfile
 import threading
@@ -39,6 +38,10 @@ MAX_TAGGED_INPUTS = 100
 _TAG_PATTERN = re.compile(r"[a-z0-9][a-z0-9_-]*")
 COMMAND_EVENT_DEDUPE_SECONDS = 2.0
 HISTORY_SIZE = 25
+QUEUE_LIMIT = 100
+WORKER_COUNT = 8
+RESULT_LIMIT = 256
+RESULT_RETENTION_SECONDS = 300
 _ID_PATTERN = re.compile(r"[0-9a-f]{1,64}")
 _HEADER_NAME = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
 
@@ -397,8 +400,13 @@ class WebhookDispatcher:
         self._previous: dict[str, Any] | None = None
         self._observed_events: dict[tuple[str, str, str], float] = {}
         self._state_lock = threading.Lock()
-        self._queue: queue.Queue = queue.Queue(maxsize=100)
-        self._thread: threading.Thread | None = None
+        self._condition = threading.Condition()
+        self._queues: dict[tuple[str, int], deque] = {}
+        self._ready: deque[tuple[str, int]] = deque()
+        self._queued = 0
+        self._workers: list[threading.Thread] = []
+        self._stopping = False
+        self._results: dict[str, dict[str, Any]] = {}
         self._history: deque[dict[str, Any]] = deque(maxlen=HISTORY_SIZE)
         self._history_lock = threading.Lock()
 
@@ -422,14 +430,56 @@ class WebhookDispatcher:
             self._history.append(entry)
 
     def start(self) -> None:
-        if self._thread is None or not self._thread.is_alive():
-            self._thread = threading.Thread(target=self._run, name="webhooks", daemon=True)
-            self._thread.start()
+        with self._condition:
+            if any(worker.is_alive() for worker in self._workers):
+                return
+            self._stopping = False
+            self._workers = [
+                threading.Thread(target=self._run, name=f"webhooks-{i}", daemon=True)
+                for i in range(WORKER_COUNT)
+            ]
+            for worker in self._workers:
+                worker.start()
 
     def stop(self) -> None:
-        if self._thread is not None:
-            self._queue.put(None)
-            self._thread.join(timeout=self.timeout + 5)
+        with self._condition:
+            self._stopping = True
+            self._condition.notify_all()
+            workers = list(self._workers)
+        deadline = time.monotonic() + self.timeout + 5
+        for worker in workers:
+            worker.join(max(0, deadline - time.monotonic()))
+
+    def _expire_results(self) -> None:
+        now = time.time()
+        self._results = {
+            key: result for key, result in self._results.items()
+            if result["state"] == "pending" or now - result["completed_at"] < RESULT_RETENTION_SECONDS
+        }
+
+    def result(self, request_id: str) -> dict[str, Any] | None:
+        with self._condition:
+            self._expire_results()
+            result = self._results.get(request_id)
+            return dict(result) if result is not None else None
+
+    def _enqueue(self, webhook: dict[str, Any], event: str, request_id: str | None = None) -> bool:
+        parts = urlsplit(webhook["url"])
+        key = (parts.hostname, parts.port if parts.port is not None else (443 if parts.scheme == "https" else 80))
+        with self._condition:
+            self._expire_results()
+            if (self._stopping or self._queued >= QUEUE_LIMIT or
+                (request_id is not None and (request_id in self._results or len(self._results) >= RESULT_LIMIT))):
+                return False
+            if request_id is not None:
+                self._results[request_id] = {"state": "pending"}
+            if key not in self._queues:
+                self._queues[key] = deque()
+                self._ready.append(key)
+            self._queues[key].append((webhook, event, request_id))
+            self._queued += 1
+            self._condition.notify()
+            return True
 
     def handle_snapshot(self, snapshot: dict[str, Any]) -> None:
         zones = snapshot.get("zones", {})
@@ -475,25 +525,38 @@ class WebhookDispatcher:
                     continue
             elif expected and expected != value:
                 continue
-            try:
-                self._queue.put_nowait((webhook, describe_event(zone, event, value)))
-            except queue.Full:
+            if not self._enqueue(webhook, describe_event(zone, event, value)):
                 LOGGER.warning("Webhook queue full; dropping webhook %r", webhook["name"] or webhook["id"])
 
-    def trigger_manual(self, webhook: dict[str, Any]) -> bool:
+    def trigger_manual(self, webhook: dict[str, Any], request_id: str | None = None) -> bool:
         """Queue a manual call, independently of automatic event matching."""
-        try:
-            self._queue.put_nowait((webhook, "manual"))
-        except queue.Full:
-            return False
-        return True
+        return self._enqueue(webhook, "manual", request_id)
 
     def _run(self) -> None:
         while True:
-            item = self._queue.get()
-            if item is None:
-                return
-            self.call(*item)
+            with self._condition:
+                while not self._ready:
+                    if self._stopping and not self._queues:
+                        return
+                    self._condition.wait()
+                key = self._ready.popleft()
+                webhook, event, request_id = self._queues[key].popleft()
+                self._queued -= 1
+            try:
+                status = self.call(webhook, event)
+            except Exception:
+                LOGGER.exception("Unexpected error calling webhook %r", webhook.get("name") or webhook.get("id"))
+                status = None
+            with self._condition:
+                if request_id is not None:
+                    self._results[request_id] = {
+                        "state": "completed", "status": status, "completed_at": time.time(),
+                    }
+                if self._queues[key]:
+                    self._ready.append(key)
+                else:
+                    del self._queues[key]
+                self._condition.notify_all()
 
     def call(self, webhook: dict[str, Any], event: str) -> int | None:
         """Perform the HTTP request for a webhook; returns the response code."""

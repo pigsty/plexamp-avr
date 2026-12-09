@@ -9,6 +9,7 @@ import queue
 import re
 import struct
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib import resources
 from typing import Any, Callable, Iterable
@@ -54,6 +55,7 @@ _ZONE_PATH = re.compile(r"/api/zones/([^/]+)")
 _ACTION_PATH = re.compile(r"/api/zones/([^/]+)/([^/]+)")
 _WEBHOOK_PATH = re.compile(r"/api/webhooks/([0-9a-f]{1,64})")
 _WEBHOOK_TRIGGER_PATH = re.compile(r"/api/webhooks/([0-9a-f]{1,64})/trigger")
+_WEBHOOK_RESULT_PATH = re.compile(r"/api/webhook-results/([0-9a-f]{32})")
 _CLOSED = None
 
 
@@ -84,6 +86,8 @@ class WebServer:
         webhook_trigger: Callable[[dict[str, Any]], bool] | None = None,
         tags: TagStore | None = None,
         webhook_history: Callable[[], list[dict[str, Any]]] | None = None,
+        webhook_trigger_result: Callable[[dict[str, Any], str], bool] | None = None,
+        webhook_result: Callable[[str], dict[str, Any] | None] | None = None,
     ):
         self.avr = avr
         self.webhooks = webhooks
@@ -94,6 +98,8 @@ class WebServer:
         self.controller = controller
         self.webhook_trigger = webhook_trigger
         self.webhook_history = webhook_history
+        self.webhook_trigger_result = webhook_trigger_result
+        self.webhook_result = webhook_result
         self._clients: set[queue.Queue] = set()
         self._clients_lock = threading.Lock()
         self._static = {
@@ -220,6 +226,13 @@ class RequestHandler(BaseHTTPRequestHandler):
             self._tags()
         elif path == "/api/debug/history":
             self._json(200, self.app.debug_history())
+        elif match := _WEBHOOK_RESULT_PATH.fullmatch(path):
+            result = self.app.webhook_result(match[1]) if self.app.webhook_result is not None else None
+            if result is None:
+                self._error(404, "webhook result unavailable or expired")
+            else:
+                result["server_time"] = time.time()
+                self._json(200, result)
         elif match := _ZONE_PATH.fullmatch(path):
             zone = normalize_zone(match[1])
             if zone is None:
@@ -434,12 +447,25 @@ class RequestHandler(BaseHTTPRequestHandler):
         body = self._read_json()
         if body is _CLOSED:
             return
-        if not isinstance(body, dict) or body:
-            self._error(400, "expected an empty JSON object")
+        if not isinstance(body, dict) or (body and (
+            set(body) != {"requestId"} or not isinstance(body["requestId"], str)
+            or not re.fullmatch(r"[0-9a-f]{32}", body["requestId"])
+        )):
+            self._error(400, "expected an empty object or a 32-character hexadecimal requestId")
             return
         webhook = store.get(webhook_id)
         if webhook is None:
             self._error(404, "unknown webhook")
+            return
+        request_id = body.get("requestId")
+        if request_id is not None:
+            if self.app.webhook_trigger_result is None:
+                self._error(503, "webhook result tracking is unavailable")
+                return
+            if not self.app.webhook_trigger_result(webhook, request_id):
+                self._error(503, "webhook queue or result storage is full, or request ID is already in use")
+                return
+            self._json(202, {"triggered": webhook_id, "requestId": request_id})
             return
         if self.app.webhook_trigger is None:
             self._error(503, "webhook dispatcher is unavailable")

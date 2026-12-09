@@ -162,6 +162,12 @@
     <section class="card" aria-labelledby="history-title">
       <h2 id="history-title">Recent activity</h2>
       <p class="muted">Last 25 of each, newest first.</p>
+      <label for="history-filter">Filter activity</label>
+      <select id="history-filter">
+        <option value="all">All</option>
+        <option value="info">Info</option>
+        <option value="errors">Errors</option>
+      </select>
       <div id="history-tabs" class="history-tabs" role="tablist" aria-label="Recent activity">
         <button type="button" role="tab" id="history-tab-updates" data-history="updates" aria-selected="true" aria-controls="history-list">AVR updates</button>
         <button type="button" role="tab" id="history-tab-commands" data-history="commands" aria-selected="false" aria-controls="history-list" tabindex="-1">Commands</button>
