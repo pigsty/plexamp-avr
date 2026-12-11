@@ -320,6 +320,7 @@ function selectNavigation() {
 const webhooks = { list: [], editing: null, pending: new Set(), favoritesDraft: null };
 const HOOK_RESULTS_KEY = "plexamp-avr-hook-results";
 const HOOK_RESULT_MS = 5000;
+const HOOK_FADE_MS = 2000;
 let hookResults = {};
 try {
   const saved = JSON.parse(sessionStorage.getItem(HOOK_RESULTS_KEY) || "{}");
@@ -342,6 +343,16 @@ function expireHookResult(id, requestId) {
   const remaining = result.expiresAt - Date.now();
   if (remaining > 0) {
     setTimeout(() => expireHookResult(id, requestId), remaining);
+    return;
+  }
+  if (!Number.isFinite(result.fadingAt)) {
+    result.fadingAt = Date.now();
+    saveHookResults();
+    renderFavoriteWebhooks();
+  }
+  const fadeRemaining = result.fadingAt + HOOK_FADE_MS - Date.now();
+  if (fadeRemaining > 0) {
+    setTimeout(() => expireHookResult(id, requestId), fadeRemaining);
     return;
   }
   delete hookResults[id];
@@ -460,8 +471,16 @@ function renderFavoriteWebhooks() {
     button.textContent = webhookDisplayName(hook);
     button.disabled = !state.socketOpen || webhooks.pending.has(hook.id);
     const result = hookResults[hook.id];
-    if (result && result.state === "completed" && result.expiresAt > Date.now()) {
+    if (result && result.state === "pending") {
+      button.classList.add("hook-pending");
+    } else if (result && result.state === "completed"
+      && (result.expiresAt > Date.now() || Number.isFinite(result.fadingAt))) {
       button.classList.add(result.ok ? "hook-success" : "hook-failure");
+      if (Number.isFinite(result.fadingAt)) {
+        button.classList.add("hook-fading");
+        const remaining = Math.max(0, result.fadingAt + HOOK_FADE_MS - Date.now());
+        button.style.setProperty("--hook-fade-duration", `${remaining}ms`);
+      }
       button.setAttribute("aria-label", `${webhookDisplayName(hook)}: last send ${result.ok ? "succeeded" : "failed"}`);
     }
     button.addEventListener("click", () => triggerWebhook(hook));
