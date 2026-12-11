@@ -473,7 +473,17 @@ class DispatcherTests(unittest.TestCase):
         self.dispatcher.handle_command("z1", "power", "off")
         self.assertTrue(self.receiver.server.requests.empty())
 
-    def test_input_hook_does_not_fire_from_stale_input_after_power_off(self):
+    def test_app_power_on_triggers_input_hook_after_fresh_input_report(self):
+        self.store.create(hook(event="input", value="CD", url=f"{self.receiver.url}/input-cd"))
+        self.dispatcher.handle_snapshot({"zones": zones(z1={"power": "off", "input": None})})
+
+        self.dispatcher.handle_command("z1", "power", "on")
+        self.dispatcher.handle_snapshot({"zones": zones(z1={"power": "on", "input": "CD"})})
+
+        self.assertEqual(self.receiver.server.requests.get(timeout=5)[1], "/input-cd")
+        self.assertTrue(self.receiver.server.requests.empty())
+
+    def test_input_hook_uses_fresh_input_after_power_off_not_stale_input(self):
         self.store.create(hook(event="input", value="", url=f"{self.receiver.url}/input"))
         self.store.create(hook(value="on", url=f"{self.receiver.url}/power-on"))
         avr = DenonClient("unused")
@@ -481,10 +491,21 @@ class DispatcherTests(unittest.TestCase):
         self.dispatcher.handle_snapshot(avr.snapshot())
         for line in ("ZMON", "SITV", "ZMOFF", "ZMON", "SICD"):
             avr._handle_line(line)
+            if line == "SICD":
+                for _ in range(3):
+                    if self.receiver.server.requests.get(timeout=5)[1] == "/input":
+                        break
+                else:
+                    self.fail("fresh input after power-on did not trigger its hook")
         avr._handle_line("SIGAME")
+        for _ in range(3):
+            if self.receiver.server.requests.get(timeout=5)[1] == "/input":
+                break
+        else:
+            self.fail("subsequent input change did not trigger its hook")
         self.dispatcher.stop()
         self.assertEqual(sorted(entry["event"] for entry in self.dispatcher.history()),
-                         ["Z1 input GAME", "Z1 power on"])
+                         ["Z1 input CD", "Z1 input GAME", "Z1 power on"])
 
     def test_history_records_recent_calls_newest_first(self):
         url = f"http://user:secret@127.0.0.1:{self.receiver.server.server_port}/ok"

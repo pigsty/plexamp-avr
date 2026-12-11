@@ -142,9 +142,10 @@ restarts; there is no time-based expiry. The activity filter shows all entries,
 successful activity (Info), or failed commands and webhook calls (Errors).
 This is not the application log; application log retention depends on the
 deployment's logging configuration.
-Power-off clears the published input state so the next power-on does not
-trigger input webhooks based on a stale input. Saved volume restoration is
-logged at INFO level, with echo, timing and cancellation details at DEBUG level.
+Power-off clears the published input state. After a power-on, an input webhook
+can fire only after the AVR reports its current input; a stale pre-power-off
+input is never reused. Saved volume restoration is logged at INFO level, with
+echo, timing and cancellation details at DEBUG level.
 
 The **Hooks** tab lists the configured webhooks sorted by zone, event and value, and lets you add, edit,
 **duplicate** (opens a pre-filled copy, handy for webhooks with similar URLs)

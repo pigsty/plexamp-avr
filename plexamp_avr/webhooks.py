@@ -413,6 +413,7 @@ class WebhookDispatcher:
         self.timeout = timeout
         self._previous: dict[str, Any] | None = None
         self._observed_events: dict[tuple[str, str, str], float] = {}
+        self._awaiting_input: set[str] = set()
         self._state_lock = threading.Lock()
         self._condition = threading.Condition()
         self._queues: dict[tuple[str, int], deque] = {}
@@ -546,12 +547,32 @@ class WebhookDispatcher:
                 if now - observed_at <= COMMAND_EVENT_DEDUPE_SECONDS
             }
             events = zone_events(previous, zones) if previous is not None else []
-            for event in events:
-                self._observed_events[event] = now
+            confirmed_inputs = []
+            if previous is not None:
+                for event in events:
+                    self._observed_events[event] = now
+                    zone, name, value = event
+                    if name == "power":
+                        if value == "on":
+                            self._awaiting_input.add(zone)
+                        else:
+                            self._awaiting_input.discard(zone)
+                    elif name == "input":
+                        self._awaiting_input.discard(zone)
+                for zone in self._awaiting_input.copy():
+                    before = previous.get(zone) or {}
+                    current = zones.get(zone) or {}
+                    value = current.get("input")
+                    if (current.get("power") == "on" and before.get("input") is None
+                            and value is not None):
+                        self._awaiting_input.discard(zone)
+                        confirmed_inputs.append((zone, str(value)))
         if previous is None:
             return
         for zone, event, value in events:
             self.trigger(zone, event, value)
+        for zone, value in confirmed_inputs:
+            self.trigger(zone, "input", value)
 
     def handle_command(self, zone: str, event: str, value: str) -> None:
         """Fire a webhook for an accepted API command and suppress its AVR echo."""
@@ -564,6 +585,13 @@ class WebhookDispatcher:
             if self._previous is None:
                 self._previous = {}
             zone_state = dict(self._previous.get(zone) or {})
+            if event == "power":
+                if value == "on" and zone_state.get("input") is None:
+                    self._awaiting_input.add(zone)
+                else:
+                    self._awaiting_input.discard(zone)
+            elif event == "input":
+                self._awaiting_input.discard(zone)
             field = {"power": "power", "input": "input", "mute": "muted"}[event]
             zone_state[field] = (value == "on") if event == "mute" else value
             self._previous[zone] = zone_state
