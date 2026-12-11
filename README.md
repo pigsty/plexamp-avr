@@ -113,7 +113,12 @@ it is preserved on later saves.
 
 Open `http://<host>:8080/` on a phone or desktop. Tabs Z1, Z2 and Z3 select the
 zone; each zone has power, input, volume (slider and −/+) and mute controls.
-State updates arrive in realtime over a WebSocket.
+The power control shows the current state separately from its **Turn on** or
+**Turn off** action. Controls pulse while a command awaits AVR confirmation;
+errors appear beside the AVR connection status, which turns orange if a command
+fails while the AVR remains connected. If volume is unknown, the slider and
+volume-up control are disabled until the AVR reports a level; volume down
+remains available. State updates arrive in realtime over a WebSocket.
 
 ![Main zone controls](docs/images/main-zone.png)
 
@@ -157,8 +162,8 @@ whenever the zone switches to any input carrying that tag.
 Mark a webhook as **Favorite** when adding or editing it to show a button in the
 **Favorite webhooks** card on every zone page. Tap a button to queue
 a manual call; it does not send an AVR command or require the AVR to be connected.
-The UI confirms when the call is queued, then outlines the button green for a
-successful HTTP result or red for a failed result for one minute. Feedback is
+The UI outlines the button green for a successful HTTP result or red for a
+failed result, with hook error details below the buttons. Feedback is
 specific to the initiating browser tab and survives a reload in that tab.
 If delivery cannot be determined, the UI reports that rather than claiming
 success. The HTTP result is also recorded in the server logs.

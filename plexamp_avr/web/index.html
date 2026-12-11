@@ -15,7 +15,10 @@
 <body>
   <header class="bar">
     <h1>Plexamp AVR</h1>
-    <span id="connection" class="status" role="status">Connecting…</span>
+    <span id="connection" class="status" role="status">
+      <span id="connection-label">Connecting…</span>
+      <span id="connection-error" role="alert" hidden></span>
+    </span>
   </header>
   <nav id="view-tabs" class="tabs" role="tablist" aria-label="Zones">
     <button type="button" role="tab" id="tab-z1" data-zone="z1" aria-selected="true" aria-controls="zone-panel">Z1</button>
@@ -27,7 +30,10 @@
   <main id="zone-panel" role="tabpanel" aria-labelledby="tab-z1">
     <section class="card row">
       <h2 id="zone-name">Main zone</h2>
-      <button type="button" id="power" class="toggle" aria-pressed="false">Off</button>
+      <div class="power-control">
+        <span id="power-state" role="status">Unknown</span>
+        <button type="button" id="power" class="toggle">Turn on</button>
+      </div>
     </section>
     <section class="card">
       <label for="input">Input</label>
@@ -39,11 +45,14 @@
         <label for="volume">Volume</label>
         <output id="volume-value" for="volume">–</output>
       </div>
-      <div class="volume">
+      <div id="volume-controls" class="volume">
         <button type="button" id="volume-down" aria-label="Volume down">−</button>
         <input type="range" id="volume" min="0" max="98" step="0.5" value="0">
         <button type="button" id="volume-up" aria-label="Volume up">+</button>
       </div>
+      <p id="volume-unavailable" class="muted volume-unavailable" hidden>
+        Volume level unavailable. The slider and volume up need a reported level; volume down is still available.
+      </p>
       <button type="button" id="mute" class="toggle wide" aria-pressed="false">Mute</button>
     </section>
     <section class="card">
@@ -56,7 +65,6 @@
         <button type="button" class="sound-mode" data-mode="pure" aria-pressed="false">Pure</button>
       </div>
     </section>
-    <p id="error" class="error" role="alert" hidden></p>
   </main>
   <main id="nav-panel" role="tabpanel" aria-labelledby="tab-nav" hidden>
     <section class="card">
@@ -185,6 +193,7 @@
         <button type="button" id="favorites-edit" aria-expanded="false" aria-controls="favorites-editor">Edit</button>
       </div>
       <div id="favorite-webhooks" class="favorite-webhooks"></div>
+      <p id="favorite-webhooks-error" class="error favorite-webhooks-error" role="alert" hidden></p>
       <form id="favorites-editor" class="form" hidden>
         <p class="muted">Drag a handle to reorder, or use the move buttons. Full-width buttons occupy their own row.</p>
         <div id="favorites-items" class="favorite-webhooks"></div>
@@ -198,7 +207,6 @@
       </form>
       <p id="favorite-webhooks-empty" class="muted">Mark favorites in the Hooks tab to trigger them here.</p>
       <p id="favorite-webhooks-status" role="status" hidden></p>
-      <p id="favorite-webhooks-error" class="error" role="alert" hidden></p>
     </section>
     <p id="debug-link" class="muted"><a href="#debug">Debug</a></p>
   </footer>

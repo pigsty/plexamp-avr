@@ -2,6 +2,11 @@
 
 const ZONE_NAMES = { z1: "Main zone", z2: "Zone 2", z3: "Zone 3" };
 const state = { zone: "z1", status: null, socketOpen: false, inputs: [], inputAliases: {}, inputTags: {}, draggingVolume: false, idleDeadline: null };
+const COMMAND_TIMEOUT_MS = 8000;
+const COMMAND_FEEDBACK_MS = 2500;
+const commandFeedback = new Map();
+let commandSequence = 0;
+let lastCommandOutcome = null;
 const $ = (id) => document.getElementById(id);
 const INPUT_HISTORY_KEY = "plexamp-avr-recent-inputs";
 let recentInputs = [];
@@ -34,9 +39,89 @@ function currentZone() {
   return (state.status && state.status.zones && state.status.zones[state.zone]) || {};
 }
 
-function showError(message) {
-  $("error").textContent = message;
-  $("error").hidden = !message;
+function commandKey(zone, action) {
+  return `${zone}:${action}`;
+}
+
+function commandPending(zone, action) {
+  const entry = commandFeedback.get(commandKey(zone, action));
+  return Boolean(entry && !entry.confirmed && !entry.failed);
+}
+
+function commandLabel(action, body) {
+  if (action === "power") return `Power ${body.power}`;
+  if (action === "input") return `Input ${body.input}`;
+  if (action === "mute") return `Mute ${body.muted ? "on" : "off"}`;
+  if (action === "volume") return "Volume";
+  if (action === "sound-mode") return `Sound mode ${body.mode}`;
+  return action;
+}
+
+function commandValue(action, zone) {
+  if (action === "mute") return zone.muted;
+  if (action === "sound-mode") return zone.sound_mode;
+  return zone[action];
+}
+
+function commandReached(entry, zone) {
+  const value = commandValue(entry.action, zone);
+  if (entry.action === "volume" && (entry.body.volume === "up" || entry.body.volume === "down")) {
+    if (!Number.isFinite(entry.initial) || !Number.isFinite(value)) return false;
+    if (Number.isFinite(entry.target)) return value === entry.target;
+    return entry.body.volume === "up" ? value > entry.initial : value < entry.initial;
+  }
+  return value !== entry.initial && value === entry.target;
+}
+
+function finishCommand(entry) {
+  clearTimeout(entry.timeout);
+  entry.confirmed = true;
+  entry.failed = false;
+  if (!lastCommandOutcome || entry.sequence >= lastCommandOutcome.sequence) {
+    lastCommandOutcome = null;
+  }
+  entry.timeout = setTimeout(() => {
+    if (commandFeedback.get(entry.key) === entry) {
+      commandFeedback.delete(entry.key);
+      render();
+    }
+  }, COMMAND_FEEDBACK_MS);
+  render();
+}
+
+function failCommand(entry, message) {
+  clearTimeout(entry.timeout);
+  entry.failed = true;
+  if (!lastCommandOutcome || entry.sequence >= lastCommandOutcome.sequence) {
+    lastCommandOutcome = {
+      sequence: entry.sequence,
+      message: `${entry.label}: ${message}`,
+    };
+  }
+  entry.timeout = setTimeout(() => {
+    if (commandFeedback.get(entry.key) === entry) {
+      commandFeedback.delete(entry.key);
+      render();
+    }
+  }, COMMAND_FEEDBACK_MS * 2);
+  render();
+}
+
+function confirmCommands(zones) {
+  for (const entry of commandFeedback.values()) {
+    if (entry.confirmed || entry.failed) continue;
+    const zone = zones && zones[entry.zone];
+    entry.observed = Boolean(zone && commandReached(entry, zone));
+    if (entry.acknowledged && entry.observed) finishCommand(entry);
+  }
+}
+
+function volumeFromCommand(command, zone) {
+  const prefix = zone === "z1" ? "MV" : zone.toUpperCase();
+  if (!command.startsWith(prefix)) return null;
+  const value = command.slice(prefix.length);
+  if (!/^\d{2,3}$/.test(value)) return null;
+  return Number(value.slice(0, 2)) + (value.length === 3 ? Number(value[2]) / 10 : 0);
 }
 
 function formatVolume(volume) {
@@ -108,33 +193,54 @@ function render() {
   renderFavoriteWebhooks();
   const avrConnected = Boolean(state.socketOpen && state.status && state.status.connected);
   const connection = $("connection");
-  connection.textContent = !state.socketOpen ? "Server offline" : avrConnected ? "AVR connected" : "AVR disconnected";
+  $("connection-label").textContent = !state.socketOpen ? "Server offline" : avrConnected ? "AVR connected" : "AVR disconnected";
+  const commandError = $("connection-error");
+  const failureMessage = lastCommandOutcome && lastCommandOutcome.message;
+  commandError.textContent = failureMessage || "";
+  commandError.title = failureMessage || "";
+  commandError.hidden = !failureMessage;
+  connection.classList.toggle("command-failed", Boolean(avrConnected && failureMessage));
   connection.classList.toggle("ok", avrConnected);
 
   const zone = currentZone();
   $("zone-name").textContent = ZONE_NAMES[state.zone];
   const on = zone.power === "on";
-  $("power").textContent = on ? "On" : zone.power === "off" ? "Off" : "–";
-  $("power").setAttribute("aria-pressed", String(on));
+  $("power-state").textContent = on ? "On" : zone.power === "off" ? "Off" : "Unknown";
+  $("power").textContent = on ? "Turn off" : "Turn on";
+  $("power").classList.toggle("command-pending", commandPending(state.zone, "power"));
   renderInputs(zone);
   renderInputShortcuts(zone, avrConnected);
+  $("input").classList.toggle("command-pending", commandPending(state.zone, "input"));
 
   const slider = $("volume");
+  const volumeKnown = Number.isFinite(zone.volume);
+  $("volume-controls").classList.toggle("command-pending", commandPending(state.zone, "volume"));
   slider.step = state.zone === "z1" ? "0.5" : "1";
-  if (!state.draggingVolume && zone.volume !== null && zone.volume !== undefined) slider.value = zone.volume;
+  if (!state.draggingVolume && volumeKnown) slider.value = zone.volume;
   if (!state.draggingVolume) $("volume-value").textContent = formatVolume(zone.volume);
+  $("volume-unavailable").hidden = volumeKnown || !avrConnected;
+  slider.disabled = !avrConnected || !volumeKnown || commandPending(state.zone, "volume");
+  $("volume-down").disabled = !avrConnected || commandPending(state.zone, "volume");
+  $("volume-up").disabled = !avrConnected || !volumeKnown || commandPending(state.zone, "volume");
   $("mute").setAttribute("aria-pressed", String(zone.muted === true));
   $("mute").textContent = zone.muted ? "Muted" : "Mute";
+  $("mute").classList.toggle("command-pending", commandPending(state.zone, "mute"));
   $("sound-mode-value").textContent = zone.sound_mode || "–";
   for (const button of document.querySelectorAll(".sound-mode")) {
     const mode = button.dataset.mode.toUpperCase();
     const activeMode = (zone.sound_mode || "").toUpperCase();
     button.setAttribute("aria-pressed", String(activeMode === mode || (mode === "PURE" && activeMode.startsWith("PURE"))));
-    button.disabled = !avrConnected || state.zone !== "z1" || !on;
+    button.classList.toggle("command-pending", commandPending(state.zone, "sound-mode"));
+    button.disabled = !avrConnected || state.zone !== "z1" || !on
+      || commandPending(state.zone, "sound-mode");
   }
 
-  for (const id of ["power", "input", "volume", "volume-down", "volume-up", "mute"]) {
-    $(id).disabled = !avrConnected;
+  $("power").disabled = !avrConnected || commandPending(state.zone, "power");
+  $("input").disabled = !avrConnected || commandPending(state.zone, "input");
+  $("mute").disabled = !avrConnected || commandPending(state.zone, "mute");
+  for (const button of document.querySelectorAll("#input-shortcuts button")) {
+    button.disabled = !avrConnected || commandPending(state.zone, "input");
+    button.classList.toggle("command-pending", commandPending(state.zone, "input"));
   }
   for (const button of document.querySelectorAll("#nav-controls button")) button.disabled = !avrConnected;
 }
@@ -287,7 +393,6 @@ function selectZone(zone) {
   $("nav-panel").hidden = true;
   $("webhooks-panel").hidden = true;
   $("zone-panel").setAttribute("aria-labelledby", `tab-${zone}`);
-  showError("");
   render();
   loadWebhooks();
 }
@@ -443,7 +548,6 @@ async function loadWebhooks() {
   } catch (error) {
     const message = error.message === "Failed to fetch" ? "Network error" : error.message;
     showWebhookError(message);
-    showFavoriteWebhookError(message);
   }
   renderWebhooks();
   renderFavoriteWebhooks();
@@ -854,21 +958,71 @@ async function deleteWebhook(hook) {
 }
 
 async function send(action, body) {
+  const zone = state.zone;
+  const key = commandKey(zone, action);
+  if (commandPending(zone, action)) return;
+  clearTimeout(commandFeedback.get(key)?.timeout);
+  const initialZone = (state.status && state.status.zones && state.status.zones[zone]) || {};
+  const entry = {
+    key,
+    sequence: ++commandSequence,
+    zone,
+    action,
+    body: { ...body },
+    initial: commandValue(action, initialZone),
+    target: null,
+    label: commandLabel(action, body),
+    message: "Sending command…",
+    startedAt: Date.now(),
+    acknowledged: false,
+    observed: false,
+    confirmed: false,
+  };
+  if (action === "power") entry.target = body.power;
+  else if (action === "input") entry.target = String(body.input).trim().toUpperCase();
+  else if (action === "mute") entry.target = Boolean(body.muted);
+  else if (action === "volume" && typeof body.volume === "number") entry.target = body.volume;
+  else if (action === "sound-mode") {
+    entry.target = ({ movie: "MOVIE", music: "MUSIC", game: "GAME", pure: "PURE DIRECT" })[body.mode];
+  }
+  entry.timeout = setTimeout(() => {
+    if (commandFeedback.get(key) !== entry) return;
+    failCommand(entry, entry.acknowledged
+      ? "AVR did not confirm the change."
+      : "No response from the server.");
+  }, COMMAND_TIMEOUT_MS);
+  commandFeedback.set(key, entry);
+  render();
   try {
-    const response = await fetch(`api/zones/${state.zone}/${action}`, {
+    const response = await fetch(`api/zones/${zone}/${action}`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
     });
     if (!response.ok) {
       const data = await response.json().catch(() => ({}));
-      showError(data.error || `Request failed (${response.status})`);
+      throw new Error(data.error || `Request failed (${response.status})`);
     } else {
-      showError("");
+      const data = await response.json();
+      if (commandFeedback.get(key) !== entry || entry.failed) return;
+      if (action === "volume" && data.command) {
+        entry.target = volumeFromCommand(data.command, zone);
+      }
+      entry.acknowledged = true;
       if (action === "input") rememberInput(body.input);
+      const currentZoneState = (state.status && state.status.zones && state.status.zones[zone]) || {};
+      entry.observed = commandReached(entry, currentZoneState);
+      if (entry.observed) {
+        finishCommand(entry);
+      } else if (entry.target !== null && entry.initial === entry.target) {
+        finishCommand(entry);
+      } else {
+        render();
+      }
     }
   } catch (error) {
-    showError("Network error");
+    if (commandFeedback.get(key) !== entry || entry.failed) return;
+    failCommand(entry, error.message === "Failed to fetch" ? "Network error." : error.message);
   }
 }
 
@@ -908,6 +1062,7 @@ function connect() {
     const message = JSON.parse(event.data);
     if (message.type === "status") {
       state.status = message;
+      confirmCommands(message.zones);
       const remaining = message.playback && message.playback.idle_remaining_seconds;
       state.idleDeadline = Number.isFinite(remaining) ? performance.now() + Math.max(0, remaining) * 1000 : null;
       render();
